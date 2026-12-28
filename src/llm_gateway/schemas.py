@@ -60,6 +60,14 @@ class ModelUsage(BaseModel):
     output_tokens: int
 
 
+class BudgetStatus(BaseModel):
+    """Where a client stands against its token budget for the current month."""
+
+    monthly_tokens: int
+    used_tokens: int
+    resets_at: str = Field(description="Start of the next UTC calendar month (ISO 8601).")
+
+
 class UsageResponse(BaseModel):
     """Body returned by ``GET /v1/usage`` for the calling key."""
 
@@ -69,3 +77,6 @@ class UsageResponse(BaseModel):
     input_tokens: int
     output_tokens: int
     by_model: list[ModelUsage]
+    budget: BudgetStatus | None = Field(
+        default=None, description="Present only when the key has a monthly budget."
+    )

@@ -17,13 +17,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--host",
-        default=os.environ.get("GATEWAY_HOST", "127.0.0.1"),
+        default=os.environ.get("GATEWAY_HOST", "").strip() or "127.0.0.1",
         help="Interface to bind (default: GATEWAY_HOST or 127.0.0.1).",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("GATEWAY_PORT", "8000")),
+        # Left as a string: argparse applies ``type`` and reports bad values cleanly.
+        default=os.environ.get("GATEWAY_PORT", "").strip() or "8000",
         help="Port to bind (default: GATEWAY_PORT or 8000).",
     )
     return parser

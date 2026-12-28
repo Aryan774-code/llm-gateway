@@ -60,7 +60,10 @@ class TokenBucketLimiter:
             bucket = self._buckets.get(client)
             if bucket is None:
                 bucket = self._buckets[client] = _Bucket(self.capacity, now)
-            elapsed = max(0.0, now - bucket.updated)
+            # Another thread may have read a later time and got the lock first.
+            # Moving ``updated`` backwards would refill the same interval twice.
+            now = max(now, bucket.updated)
+            elapsed = now - bucket.updated
             bucket.tokens = min(self.capacity, bucket.tokens + elapsed * self.refill_per_sec)
             bucket.updated = now
 

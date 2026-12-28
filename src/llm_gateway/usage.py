@@ -5,7 +5,9 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -20,7 +22,19 @@ CREATE TABLE IF NOT EXISTS usage_events (
     cached        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_usage_client ON usage_events (client);
+CREATE INDEX IF NOT EXISTS idx_usage_client_time ON usage_events (client, created_at);
 """
+
+
+def month_bounds(timestamp: float) -> tuple[float, float]:
+    """Return the start (inclusive) and end (exclusive) of the UTC calendar month."""
+    moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+    start = datetime(moment.year, moment.month, 1, tzinfo=timezone.utc)
+    if moment.month == 12:
+        end = datetime(moment.year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        end = datetime(moment.year, moment.month + 1, 1, tzinfo=timezone.utc)
+    return start.timestamp(), end.timestamp()
 
 
 @dataclass(frozen=True)
@@ -43,9 +57,13 @@ class UsageStore:
 
     Args:
         path: SQLite file path, or ``":memory:"`` for a throwaway database.
+        clock: Wall-clock time source (Unix seconds), injectable for tests.
     """
 
-    def __init__(self, path: str = ":memory:") -> None:
+    def __init__(
+        self, path: str = ":memory:", clock: Callable[[], float] = time.time
+    ) -> None:
+        self._clock = clock
         # One connection shared across FastAPI's worker threads, guarded by a lock.
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._lock = threading.Lock()
@@ -69,7 +87,7 @@ class UsageStore:
                 "INSERT INTO usage_events (created_at, request_id, client, provider, model,"
                 " input_tokens, output_tokens, cached) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    time.time(),
+                    self._clock(),
                     request_id,
                     client,
                     provider,
@@ -91,6 +109,16 @@ class UsageStore:
                 (client,),
             ).fetchall()
         return [ModelTotals(*row) for row in rows]
+
+    def tokens_between(self, client: str, start: float, end: float) -> int:
+        """Return input plus output tokens ``client`` used in ``[start, end)``."""
+        with self._lock:
+            (total,) = self._conn.execute(
+                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_events"
+                " WHERE client = ? AND created_at >= ? AND created_at < ?",
+                (client, start, end),
+            ).fetchone()
+        return int(total)
 
     def close(self) -> None:
         """Close the underlying connection."""

@@ -29,6 +29,11 @@ llm-gateway = "llm_gateway.__main__:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[[tool.mypy.overrides]]
+# Optional extra, imported lazily; not installed for development.
+module = "anthropic"
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

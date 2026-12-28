@@ -37,9 +37,15 @@ class KeyAuthenticator:
 
     def authenticate(self, presented: str | None) -> str | None:
         """Return the client name for ``presented``, or ``None`` if it is not valid."""
-        candidate = hashlib.sha256((presented or "").encode()).digest()
+        candidates = [hashlib.sha256((presented or "").encode()).digest()]
+        if presented and not presented.isascii():
+            # Header bytes reach us decoded as Latin-1, but most clients send
+            # UTF-8, so a non-ASCII key also has to be compared as raw bytes.
+            raw = presented.encode("latin-1", errors="replace")
+            candidates.append(hashlib.sha256(raw).digest())
         matched: str | None = None
         for name, digest in self._digests.items():
-            if hmac.compare_digest(candidate, digest):
-                matched = name
+            for candidate in candidates:
+                if hmac.compare_digest(candidate, digest):
+                    matched = name
         return matched if presented else None

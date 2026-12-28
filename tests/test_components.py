@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from llm_gateway.__main__ import build_parser
 from llm_gateway.auth import KeyAuthenticator, extract_key
 from llm_gateway.cache import TTLCache, request_hash
 from llm_gateway.config import DEFAULT_MODEL, ConfigError, Settings, parse_api_keys
+from llm_gateway.middleware import resolve_request_id
 from llm_gateway.providers import MockProvider, ProviderMessage, ProviderRequest, build_provider
 from llm_gateway.ratelimit import TokenBucketLimiter
 from llm_gateway.usage import UsageStore
@@ -72,6 +74,63 @@ def test_build_provider_rejects_unknown_names() -> None:
         build_provider(Settings(provider="carrier-pigeon"))
 
 
+@pytest.mark.parametrize("value", ["nan", "inf"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GATEWAY_RATE_LIMIT_CAPACITY",
+        "GATEWAY_RATE_LIMIT_REFILL_PER_SEC",
+        "GATEWAY_CACHE_TTL_SECONDS",
+        "GATEWAY_CACHE_MAX_ENTRIES",
+        "GATEWAY_MAX_TOKENS",
+    ],
+)
+def test_settings_reject_non_finite_numbers(name: str, value: str) -> None:
+    with pytest.raises(ConfigError, match=name):
+        Settings.from_env({name: value})
+
+
+def test_settings_reject_fractional_counts() -> None:
+    assert Settings.from_env({"GATEWAY_MAX_TOKENS": "2e3"}).default_max_tokens == 2000
+    with pytest.raises(ConfigError, match="whole number"):
+        Settings.from_env({"GATEWAY_MAX_TOKENS": "1.9"})
+
+
+def test_two_clients_cannot_share_a_secret() -> None:
+    with pytest.raises(ConfigError) as excinfo:
+        parse_api_keys("a:s3cret,b:s3cret")
+    assert "s3cret" not in str(excinfo.value)
+
+
+def test_undecodable_keys_are_a_config_error_without_the_secret() -> None:
+    # os.environ represents undecodable bytes as lone surrogates.
+    with pytest.raises(ConfigError) as excinfo:
+        parse_api_keys("a:s3cret\udcff")
+    assert "s3cret" not in str(excinfo.value)
+    assert excinfo.value.__suppress_context__
+
+
+def test_blank_host_and_port_fall_back_to_the_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An empty host would otherwise bind every interface.
+    monkeypatch.setenv("GATEWAY_HOST", "")
+    monkeypatch.setenv("GATEWAY_PORT", "")
+    args = build_parser().parse_args([])
+    assert (args.host, args.port) == ("127.0.0.1", 8000)
+
+
+def test_bad_port_variable_is_a_usage_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GATEWAY_PORT", "http")
+    with pytest.raises(SystemExit) as excinfo:
+        build_parser().parse_args([])
+    assert excinfo.value.code == 2
+
+
+def test_request_id_with_trailing_newline_is_replaced() -> None:
+    assert resolve_request_id("trace-1") == "trace-1"
+    assert resolve_request_id("trace-1\n") != "trace-1\n"
+    assert resolve_request_id("a" * 65) != "a" * 65
+
+
 # --- auth -------------------------------------------------------------------
 
 
@@ -91,6 +150,15 @@ def test_authenticator_matches_only_exact_keys() -> None:
     assert auth.authenticate("") is None
     assert auth.authenticate(None) is None
     assert KeyAuthenticator({}).authenticate("anything") is None
+
+
+def test_non_ascii_keys_match_utf8_and_latin1_header_bytes() -> None:
+    auth = KeyAuthenticator({"alice": "clé"})
+    # Servers decode header bytes as Latin-1, whatever the client encoded.
+    assert auth.authenticate("clé".encode("utf-8").decode("latin-1")) == "alice"
+    assert auth.authenticate("clé") == "alice"
+    assert auth.authenticate("cle") is None
+    assert auth.authenticate("cl\u20ac") is None
 
 
 # --- rate limiter -----------------------------------------------------------
@@ -117,6 +185,14 @@ def test_token_bucket_never_exceeds_capacity_and_isolates_clients() -> None:
     assert limiter.check("b").allowed is True
 
 
+def test_token_bucket_does_not_refill_twice_after_a_stale_clock_reading() -> None:
+    # Threads read the clock before taking the lock, so readings can arrive
+    # out of order. Two tokens plus one second of refill allow three requests.
+    readings = iter([100.0, 100.0, 101.0, 100.0, 101.0])
+    limiter = TokenBucketLimiter(capacity=2, refill_per_sec=1, clock=lambda: next(readings))
+    assert [limiter.check("k").allowed for _ in range(5)] == [True, True, True, False, False]
+
+
 def test_token_bucket_without_refill_never_recovers() -> None:
     clock = FakeClock()
     limiter = TokenBucketLimiter(capacity=1, refill_per_sec=0, clock=clock)
@@ -137,6 +213,13 @@ def test_request_hash_is_stable_and_sensitive_to_every_field() -> None:
     assert base != request_hash("mock", "m2", _request("hi"))
     assert base != request_hash("other", "m1", _request("hi"))
     assert base != request_hash("mock", "m1", _request("hi", max_tokens=5))
+
+
+def test_request_hash_can_be_scoped_to_a_client() -> None:
+    shared = request_hash("mock", "m1", _request())
+    alice = request_hash("mock", "m1", _request(), client="alice")
+    assert alice == request_hash("mock", "m1", _request(), client="alice")
+    assert len({shared, alice, request_hash("mock", "m1", _request(), client="bob")}) == 3
 
 
 def test_request_hash_distinguishes_roles() -> None:

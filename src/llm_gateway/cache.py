@@ -15,18 +15,24 @@ from .providers.base import ProviderRequest
 V = TypeVar("V")
 
 
-def request_hash(provider: str, model: str, request: ProviderRequest) -> str:
+def request_hash(
+    provider: str, model: str, request: ProviderRequest, *, client: str | None = None
+) -> str:
     """Return a stable SHA-256 hex digest identifying a provider request.
 
     The payload is serialised as canonical JSON (sorted keys, fixed
-    separators) so logically equal requests always hash the same.
+    separators) so logically equal requests always hash the same. Passing
+    ``client`` makes the digest specific to that client, so clients cannot
+    receive each other's cached answers.
     """
-    payload = {
+    payload: dict[str, object] = {
         "provider": provider,
         "model": model,
         "max_tokens": request.max_tokens,
         "messages": [[m.role, m.content] for m in request.messages],
     }
+    if client is not None:
+        payload["client"] = client
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

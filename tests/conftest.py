@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -52,8 +53,14 @@ def make_app(clock: FakeClock, provider: MockProvider) -> Callable[..., FastAPI]
             "cache_ttl_seconds": 60,
         }
         backend = overrides.pop("provider", provider)
+        wall_clock = overrides.pop("wall_clock", time.time)
         values.update(overrides)
-        return create_app(Settings(**values), provider=backend, clock=clock)  # type: ignore[arg-type]
+        return create_app(
+            Settings(**values),  # type: ignore[arg-type]
+            provider=backend,  # type: ignore[arg-type]
+            clock=clock,
+            wall_clock=wall_clock,  # type: ignore[arg-type]
+        )
 
     return _make
 

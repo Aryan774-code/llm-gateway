@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Callable
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -61,6 +62,22 @@ def test_invalid_bodies_are_rejected(client: TestClient) -> None:
     assert client.post("/v1/chat", json=bad_role, headers=ALICE).status_code == 422
     unknown_field = chat_body(temperature=0.2)
     assert client.post("/v1/chat", json=unknown_field, headers=ALICE).status_code == 422
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"messages": [{"role": "user", "content": "\\ud800"}]}',
+        b'{"messages": [{"role": "user", "content": "x"}], "\\ud800": 1}',
+        b'{"messages": [{"role": "user", "content": "x"}], "max_tokens": NaN}',
+        b'{"messages": [{"role": "user", "content": "x"}], "max_tokens": 1e999}',
+    ],
+)
+def test_unserialisable_input_is_a_422_not_a_500(client: TestClient, raw: bytes) -> None:
+    headers = {**ALICE, "Content-Type": "application/json"}
+    response = client.post("/v1/chat", content=raw, headers=headers)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][0] == "body"
 
 
 def test_identical_request_is_served_from_cache(
