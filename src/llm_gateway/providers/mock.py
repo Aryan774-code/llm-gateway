@@ -38,7 +38,7 @@ class MockProvider:
         reply = " ".join(words[: request.max_tokens])
         return ProviderResult(
             content=reply,
-            model=self.model,
+            model=request.model or self.model,
             finish_reason="max_tokens" if truncated else "end_turn",
             input_tokens=sum(count_tokens(m.content) for m in request.messages),
             output_tokens=count_tokens(reply),

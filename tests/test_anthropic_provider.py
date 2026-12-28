@@ -6,14 +6,15 @@ records the keyword arguments it would have sent to the Messages API.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 
-from llm_gateway.config import Settings
+from llm_gateway.config import ConfigError, Settings
 from llm_gateway.providers import ProviderError, ProviderMessage, ProviderRequest, build_provider
-from llm_gateway.providers.anthropic import FALLBACK_BETA, AnthropicProvider
+from llm_gateway.providers.anthropic import FALLBACK_BETA, AnthropicProvider, _translate_error
 
 
 class StubMessages:
@@ -127,6 +128,124 @@ def test_upstream_failures_are_wrapped_without_leaking_details() -> None:
 def test_missing_api_key_fails_at_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     # With no key the provider must refuse to start, before any client exists.
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    with pytest.raises(ProviderError) as excinfo:
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
         build_provider(Settings(provider="anthropic"))
-    assert "ANTHROPIC_API_KEY" in excinfo.value.message
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
+        Settings.from_env({"GATEWAY_PROVIDER": "anthropic"})
+    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
+        Settings.from_env({"GATEWAY_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "  "})
+
+
+def test_requested_model_overrides_the_configured_one() -> None:
+    stub = StubClient(_response())
+    request = ProviderRequest(
+        (ProviderMessage("user", "Capital of France?"),), max_tokens=10, model="other-model"
+    )
+    AnthropicProvider(client=stub).complete(request)
+    assert stub.messages.calls[0]["model"] == "other-model"
+
+
+def _fake_sdk() -> ModuleType:
+    """A stand-in ``anthropic`` module with the SDK's exception hierarchy.
+
+    The real classes are exercised in ``test_anthropic_sdk_errors.py``, which
+    needs the optional extra. This keeps the mapping covered without it.
+    """
+    sdk = ModuleType("anthropic")
+
+    class APIError(Exception):
+        pass
+
+    class APIConnectionError(APIError):
+        pass
+
+    class APITimeoutError(APIConnectionError):
+        pass
+
+    class APIStatusError(APIError):
+        def __init__(self, status_code: int, headers: dict[str, str] | None = None) -> None:
+            super().__init__(f"upstream said {status_code}: secret upstream detail")
+            self.status_code = status_code
+            self.response = SimpleNamespace(headers=headers or {})
+
+    class Anthropic:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    sdk.APIError = APIError  # type: ignore[attr-defined]
+    sdk.APIConnectionError = APIConnectionError  # type: ignore[attr-defined]
+    sdk.APITimeoutError = APITimeoutError  # type: ignore[attr-defined]
+    sdk.APIStatusError = APIStatusError  # type: ignore[attr-defined]
+    sdk.Anthropic = Anthropic  # type: ignore[attr-defined]
+    for name in (
+        "RateLimitError",
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "NotFoundError",
+        "BadRequestError",
+    ):
+        setattr(sdk, name, type(name, (APIStatusError,), {}))
+    return sdk
+
+
+@pytest.fixture
+def fake_sdk(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    sdk = _fake_sdk()
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    return sdk
+
+
+def test_timeout_and_retries_reach_the_sdk_client(
+    fake_sdk: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "placeholder")
+    settings = Settings.from_env(
+        {
+            "GATEWAY_PROVIDER": "anthropic",
+            "ANTHROPIC_API_KEY": "placeholder",
+            "GATEWAY_UPSTREAM_TIMEOUT_SECONDS": "7.5",
+            "GATEWAY_UPSTREAM_MAX_RETRIES": "0",
+        }
+    )
+    provider = build_provider(settings)
+    assert provider._client.kwargs == {  # type: ignore[attr-defined]
+        "api_key": "placeholder",
+        "timeout": 7.5,
+        "max_retries": 0,
+    }
+    defaults = build_provider(Settings(provider="anthropic"))
+    assert defaults._client.kwargs["timeout"] == 120.0  # type: ignore[attr-defined]
+    assert defaults._client.kwargs["max_retries"] == 2  # type: ignore[attr-defined]
+
+
+def test_sdk_errors_map_to_statuses_that_keep_their_meaning(fake_sdk: ModuleType) -> None:
+    def translate(name: str, *args: Any) -> tuple[int, float | None]:
+        error = _translate_error(getattr(fake_sdk, name)(*args))
+        assert "secret upstream detail" not in error.message
+        return error.status_code, error.retry_after
+
+    assert translate("APITimeoutError") == (504, None)
+    assert translate("APIConnectionError") == (503, None)
+    assert translate("RateLimitError", 429, {"retry-after": "12"}) == (429, 12.0)
+    assert translate("RateLimitError", 429) == (429, None)
+    assert translate("RateLimitError", 429, {"retry-after": "soon"}) == (429, None)
+    assert translate("RateLimitError", 429, {"retry-after": "-5"}) == (429, None)
+    assert translate("RateLimitError", 429, {"retry-after": "999999"}) == (429, 3600.0)
+    assert translate("BadRequestError", 400) == (400, None)
+    assert translate("APIStatusError", 422) == (400, None)
+    assert translate("APIStatusError", 413) == (413, None)
+    assert translate("APIStatusError", 408) == (504, None)
+    assert translate("APIStatusError", 529, {"retry-after": "3"}) == (503, 3.0)
+    assert translate("APIStatusError", 500) == (502, None)
+    # The gateway's own credentials or model name: not something the caller can fix.
+    assert translate("AuthenticationError", 401) == (502, None)
+    assert translate("PermissionDeniedError", 403) == (502, None)
+    assert translate("NotFoundError", 404) == (502, None)
+    assert _translate_error(RuntimeError("x")).status_code == 502
+
+
+def test_translated_errors_come_out_of_complete(fake_sdk: ModuleType) -> None:
+    stub = StubClient(error=fake_sdk.APITimeoutError())
+    with pytest.raises(ProviderError) as excinfo:
+        AnthropicProvider(client=stub).complete(_request())
+    assert excinfo.value.status_code == 504

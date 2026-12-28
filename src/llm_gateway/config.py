@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 
 DEFAULT_MODEL = "claude-sonnet-5-6"
 CACHE_SCOPES = ("client", "shared")
+PROVIDERS = ("mock", "anthropic")
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+#: Values the Anthropic API accepts for ``output_config.effort``; ``""`` omits the field.
+EFFORT_LEVELS = ("", "low", "medium", "high", "xhigh", "max")
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"", "0", "false", "no", "off"})
 
 
 class ConfigError(ValueError):
@@ -101,6 +107,51 @@ def parse_key_budgets(raw: str) -> dict[str, int]:
     return budgets
 
 
+def parse_models(raw: str) -> frozenset[str]:
+    """Parse ``GATEWAY_MODELS``: model names separated by commas or ``|``."""
+    return frozenset(m.strip() for m in raw.replace("|", ",").split(",") if m.strip())
+
+
+def parse_prices(raw: str) -> dict[str, tuple[float, float]]:
+    """Parse ``GATEWAY_PRICES``: ``model:input|output`` pairs, per million tokens.
+
+    The model name is everything before the last colon, so names that contain
+    a colon themselves still work.
+    """
+    prices: dict[str, tuple[float, float]] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        model, sep, value = (part.strip() for part in item.rpartition(":"))
+        parts = [part.strip() for part in value.split("|")]
+        if not sep or not model or len(parts) != 2:
+            raise ConfigError("GATEWAY_PRICES entries must look like 'model:input|output'")
+        if model in prices:
+            raise ConfigError(f"GATEWAY_PRICES has a duplicate model: {model!r}")
+        try:
+            pair = (float(parts[0]), float(parts[1]))
+        except ValueError as exc:
+            raise ConfigError(
+                f"GATEWAY_PRICES for model {model!r} must be two numbers, got {value!r}"
+            ) from exc
+        if not all(math.isfinite(price) and price >= 0 for price in pair):
+            raise ConfigError(
+                f"GATEWAY_PRICES for model {model!r} must be finite and not negative"
+            )
+        prices[model] = pair
+    return prices
+
+
+def _flag(env: Mapping[str, str], name: str) -> bool:
+    raw = env.get(name, "").strip().lower()
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    raise ConfigError(f"{name} must be one of 1/true/yes/on or 0/false/no/off, got {raw!r}")
+
+
 def _number(env: Mapping[str, str], name: str, default: float, *, minimum: float) -> float:
     raw = env.get(name)
     if raw is None or raw.strip() == "":
@@ -148,8 +199,39 @@ class Settings:
     metrics_token: str = field(default="", repr=False)
     db_path: str = "gateway_usage.db"
     log_level: str = "INFO"
+    docs_enabled: bool = False
+    max_body_bytes: int = 1_048_576
+    upstream_timeout_seconds: float = 120.0
+    upstream_max_retries: int = 2
+    auth_failure_limit: int = 10
+    auth_failure_window_seconds: float = 60.0
+    models: frozenset[str] = frozenset()
+    prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)
+    usage_retention_days: int | None = None
 
     def __post_init__(self) -> None:
+        if self.log_level not in LOG_LEVELS:
+            raise ConfigError(
+                f"GATEWAY_LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}, got {self.log_level!r}"
+            )
+        if self.effort not in EFFORT_LEVELS:
+            raise ConfigError(
+                "GATEWAY_EFFORT must be empty or one of "
+                + ", ".join(level for level in EFFORT_LEVELS if level)
+                + f", got {self.effort!r}"
+            )
+        if not isinstance(self.refusal_fallback, bool):
+            raise ConfigError("GATEWAY_REFUSAL_FALLBACK must be true or false")
+        if (
+            self.usage_retention_days is not None
+            and self.usage_retention_days < 31
+            and self.key_monthly_tokens
+        ):
+            raise ConfigError(
+                "GATEWAY_USAGE_RETENTION_DAYS must be at least 31 while"
+                " GATEWAY_KEY_MONTHLY_TOKENS is set: monthly budgets are counted from"
+                " the stored usage rows"
+            )
         if self.cache_scope not in CACHE_SCOPES:
             raise ConfigError(
                 f"GATEWAY_CACHE_SCOPE must be 'client' or 'shared', got {self.cache_scope!r}"
@@ -169,13 +251,20 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         """Build settings from ``env`` (defaults to ``os.environ``)."""
         env = os.environ if env is None else env
+        provider = env.get("GATEWAY_PROVIDER", "mock").strip().lower() or "mock"
+        if provider not in PROVIDERS:
+            raise ConfigError(
+                f"Unknown GATEWAY_PROVIDER {provider!r}; expected 'mock' or 'anthropic'."
+            )
+        if provider == "anthropic" and not env.get("ANTHROPIC_API_KEY", "").strip():
+            raise ConfigError("ANTHROPIC_API_KEY must be set when GATEWAY_PROVIDER=anthropic")
+        retention = env.get("GATEWAY_USAGE_RETENTION_DAYS", "").strip()
         return cls(
             api_keys=parse_api_keys(env.get("GATEWAY_API_KEYS", "")),
-            provider=env.get("GATEWAY_PROVIDER", "mock").strip().lower() or "mock",
+            provider=provider,
             model=env.get("GATEWAY_MODEL", "").strip() or DEFAULT_MODEL,
             effort=env.get("GATEWAY_EFFORT", "medium").strip().lower(),
-            refusal_fallback=env.get("GATEWAY_REFUSAL_FALLBACK", "").strip().lower()
-            in {"1", "true", "yes", "on"},
+            refusal_fallback=_flag(env, "GATEWAY_REFUSAL_FALLBACK"),
             default_max_tokens=_whole_number(env, "GATEWAY_MAX_TOKENS", 1024, minimum=1),
             rate_limit_capacity=_number(env, "GATEWAY_RATE_LIMIT_CAPACITY", 10, minimum=1),
             rate_limit_refill_per_sec=_number(
@@ -189,4 +278,23 @@ class Settings:
             metrics_token=env.get("GATEWAY_METRICS_TOKEN", "").strip(),
             db_path=env.get("GATEWAY_DB_PATH", "").strip() or "gateway_usage.db",
             log_level=env.get("GATEWAY_LOG_LEVEL", "INFO").strip().upper() or "INFO",
+            docs_enabled=_flag(env, "GATEWAY_DOCS"),
+            max_body_bytes=_whole_number(env, "GATEWAY_MAX_BODY_BYTES", 1_048_576, minimum=1),
+            upstream_timeout_seconds=_number(
+                env, "GATEWAY_UPSTREAM_TIMEOUT_SECONDS", 120.0, minimum=0.001
+            ),
+            upstream_max_retries=_whole_number(
+                env, "GATEWAY_UPSTREAM_MAX_RETRIES", 2, minimum=0
+            ),
+            auth_failure_limit=_whole_number(env, "GATEWAY_AUTH_FAILURE_LIMIT", 10, minimum=0),
+            auth_failure_window_seconds=_number(
+                env, "GATEWAY_AUTH_FAILURE_WINDOW_SECONDS", 60.0, minimum=1
+            ),
+            models=parse_models(env.get("GATEWAY_MODELS", "")),
+            prices=parse_prices(env.get("GATEWAY_PRICES", "")),
+            usage_retention_days=(
+                _whole_number(env, "GATEWAY_USAGE_RETENTION_DAYS", 0, minimum=1)
+                if retention
+                else None
+            ),
         )

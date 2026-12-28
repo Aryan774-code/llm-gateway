@@ -7,7 +7,8 @@ import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Generic, TypeVar
 
 from .providers.base import ProviderRequest
@@ -74,6 +75,11 @@ class TTLCache(Generic[V]):
                 return None
             return value
 
+    def delete(self, key: str) -> None:
+        """Forget ``key`` if it is stored."""
+        with self._lock:
+            self._entries.pop(key, None)
+
     def set(self, key: str, value: V) -> None:
         """Store ``value`` under ``key`` for ``ttl_seconds``."""
         if self.ttl_seconds <= 0:
@@ -83,3 +89,37 @@ class TTLCache(Generic[V]):
             self._entries[key] = (self._clock() + self.ttl_seconds, value)
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
+
+
+class KeyedLocks:
+    """One lock per key, created on demand and dropped when nobody holds it.
+
+    Used so that concurrent identical requests reach the provider once: the
+    first caller holds the key's lock while it calls upstream and fills the
+    cache, and the others wait, then find the cached answer.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, tuple[threading.Lock, int]] = {}
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._locks)
+
+    @contextmanager
+    def holding(self, key: str) -> Iterator[None]:
+        """Hold the lock for ``key`` for the duration of the ``with`` block."""
+        with self._guard:
+            lock, waiters = self._locks.get(key, (threading.Lock(), 0))
+            self._locks[key] = (lock, waiters + 1)
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                lock, waiters = self._locks[key]
+                if waiters <= 1:
+                    del self._locks[key]
+                else:
+                    self._locks[key] = (lock, waiters - 1)

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -28,12 +29,12 @@ CREATE INDEX IF NOT EXISTS idx_usage_client_time ON usage_events (client, create
 
 def month_bounds(timestamp: float) -> tuple[float, float]:
     """Return the start (inclusive) and end (exclusive) of the UTC calendar month."""
-    moment = datetime.fromtimestamp(timestamp, tz=timezone.utc)
-    start = datetime(moment.year, moment.month, 1, tzinfo=timezone.utc)
+    moment = datetime.fromtimestamp(timestamp, tz=UTC)
+    start = datetime(moment.year, moment.month, 1, tzinfo=UTC)
     if moment.month == 12:
-        end = datetime(moment.year + 1, 1, 1, tzinfo=timezone.utc)
+        end = datetime(moment.year + 1, 1, 1, tzinfo=UTC)
     else:
-        end = datetime(moment.year, moment.month + 1, 1, tzinfo=timezone.utc)
+        end = datetime(moment.year, moment.month + 1, 1, tzinfo=UTC)
     return start.timestamp(), end.timestamp()
 
 
@@ -64,11 +65,30 @@ class UsageStore:
         self, path: str = ":memory:", clock: Callable[[], float] = time.time
     ) -> None:
         self._clock = clock
-        # One connection shared across FastAPI's worker threads, guarded by a lock.
-        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._path = path
+        self._conn: sqlite3.Connection | None = None
         self._lock = threading.Lock()
-        with self._lock, self._conn:
-            self._conn.executescript(_SCHEMA)
+        with self._lock:
+            # Opened now so an unusable path fails at start-up, not on a request.
+            self._connection()
+
+    def _connection(self) -> sqlite3.Connection:
+        """Return the open connection, opening it first if needed. Caller holds the lock.
+
+        Reopening after :meth:`close` lets one application object be started,
+        stopped and started again.
+        """
+        if self._conn is None:
+            # One connection shared across FastAPI's worker threads, guarded by a lock.
+            conn = sqlite3.connect(self._path, check_same_thread=False)
+            try:
+                with conn:
+                    conn.executescript(_SCHEMA)
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
+        return self._conn
 
     def record(
         self,
@@ -82,8 +102,8 @@ class UsageStore:
         cached: bool,
     ) -> None:
         """Append one usage event."""
-        with self._lock, self._conn:
-            self._conn.execute(
+        with self._lock, self._connection() as conn:
+            conn.execute(
                 "INSERT INTO usage_events (created_at, request_id, client, provider, model,"
                 " input_tokens, output_tokens, cached) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
@@ -98,29 +118,42 @@ class UsageStore:
                 ),
             )
 
-    def totals(self, client: str) -> list[ModelTotals]:
-        """Return usage for ``client`` grouped by provider and model."""
+    def totals(self, client: str, since: float | None = None) -> list[ModelTotals]:
+        """Return usage for ``client`` grouped by provider and model.
+
+        ``since`` (Unix seconds, inclusive) limits the totals to newer events.
+        """
         with self._lock:
-            rows = self._conn.execute(
+            rows = self._connection().execute(
                 "SELECT provider, model, COUNT(*), SUM(cached),"
                 " SUM(input_tokens), SUM(output_tokens)"
-                " FROM usage_events WHERE client = ?"
+                " FROM usage_events WHERE client = ? AND created_at >= ?"
                 " GROUP BY provider, model ORDER BY provider, model",
-                (client,),
+                (client, -math.inf if since is None else since),
             ).fetchall()
         return [ModelTotals(*row) for row in rows]
 
     def tokens_between(self, client: str, start: float, end: float) -> int:
         """Return input plus output tokens ``client`` used in ``[start, end)``."""
         with self._lock:
-            (total,) = self._conn.execute(
+            (total,) = self._connection().execute(
                 "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_events"
                 " WHERE client = ? AND created_at >= ? AND created_at < ?",
                 (client, start, end),
             ).fetchone()
         return int(total)
 
+    def prune(self, older_than: float) -> int:
+        """Delete events recorded before ``older_than`` (Unix seconds); return the count."""
+        with self._lock, self._connection() as conn:
+            cursor = conn.execute(
+                "DELETE FROM usage_events WHERE created_at < ?", (older_than,)
+            )
+            return int(cursor.rowcount)
+
     def close(self) -> None:
-        """Close the underlying connection."""
+        """Close the underlying connection. The next use opens a new one."""
         with self._lock:
-            self._conn.close()
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None

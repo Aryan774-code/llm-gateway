@@ -128,6 +128,12 @@ class GatewayMetrics:
             "gateway_rate_limited_total",
             "Chat requests refused by the token-bucket rate limiter.",
         )
+        self.auth_failures = Counter(
+            "gateway_auth_failures_total",
+            "Requests refused for a bad or missing key (invalid_key) or because their"
+            " source had sent too many bad keys (locked_out).",
+            ("result",),
+        )
         self.tokens = Counter(
             "gateway_tokens_total",
             "Tokens reported by the provider. Cache hits add nothing.",
@@ -135,12 +141,19 @@ class GatewayMetrics:
         )
         for result in ("hit", "miss"):
             self.cache_lookups.inc(result, amount=0)
+        for result in ("invalid_key", "locked_out"):
+            self.auth_failures.inc(result, amount=0)
 
     def render(self) -> str:
         """Return all metrics as one exposition document."""
         lines: list[str] = []
         for metric in (
-            self.requests, self.latency, self.cache_lookups, self.rate_limited, self.tokens
+            self.requests,
+            self.latency,
+            self.cache_lookups,
+            self.rate_limited,
+            self.auth_failures,
+            self.tokens,
         ):
             lines += metric.render()
         return "\n".join(lines) + "\n"

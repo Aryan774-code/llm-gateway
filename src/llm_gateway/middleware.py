@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .logging_setup import LOGGER_NAME, request_id_var
 from .metrics import UNMATCHED_ROUTE, GatewayMetrics
@@ -69,3 +70,64 @@ async def request_context_middleware(
         return response
     finally:
         request_id_var.reset(token)
+
+
+class _BodyTooLarge(Exception):
+    """Raised from ``receive`` once a request body passes the configured limit."""
+
+
+class BodyLimitMiddleware:
+    """Refuse request bodies larger than ``max_bytes`` with ``413``.
+
+    A declared ``Content-Length`` over the limit is refused before any of the
+    body is read. A body with no declared length (chunked) is counted as it
+    arrives and refused as soon as it passes the limit, so the gateway never
+    holds more than ``max_bytes`` of one request in memory.
+    """
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def _refuse(self, scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse(
+            status_code=413,
+            content={"detail": f"Request body is larger than {self.max_bytes} bytes"},
+            headers={"Connection": "close"},
+        )
+        await response(scope, receive, send)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope.get("headers", ()):
+            if name == b"content-length":
+                declared = value.decode("latin-1").strip()
+                if declared.isascii() and declared.isdigit() and int(declared) > self.max_bytes:
+                    await self._refuse(scope, receive, send)
+                    return
+        received = 0
+        started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise _BodyTooLarge
+            return message
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _BodyTooLarge:
+            if started:
+                raise
+            await self._refuse(scope, receive, send)

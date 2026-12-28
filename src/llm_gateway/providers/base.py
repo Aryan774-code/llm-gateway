@@ -16,10 +16,15 @@ class ProviderMessage:
 
 @dataclass(frozen=True)
 class ProviderRequest:
-    """Everything a provider needs to produce one completion."""
+    """Everything a provider needs to produce one completion.
+
+    ``model`` is set when the caller asked for a specific model the gateway
+    has agreed to; ``None`` means the provider's configured model.
+    """
 
     messages: tuple[ProviderMessage, ...]
     max_tokens: int
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -38,12 +43,16 @@ class ProviderError(Exception):
 
     ``status_code`` is the HTTP status the gateway returns. ``message`` must be
     safe to show to callers: no credentials and no upstream response bodies.
+    ``retry_after`` (seconds), when known, is passed on as a ``Retry-After`` header.
     """
 
-    def __init__(self, message: str, *, status_code: int = 502) -> None:
+    def __init__(
+        self, message: str, *, status_code: int = 502, retry_after: float | None = None
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 @runtime_checkable

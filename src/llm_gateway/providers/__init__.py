@@ -28,6 +28,8 @@ def build_provider(settings: Settings) -> Provider:
             model=settings.model,
             effort=settings.effort,
             refusal_fallback=settings.refusal_fallback,
+            timeout=settings.upstream_timeout_seconds,
+            max_retries=settings.upstream_max_retries,
         )
     raise ConfigError(
         f"Unknown GATEWAY_PROVIDER {settings.provider!r}; expected 'mock' or 'anthropic'."

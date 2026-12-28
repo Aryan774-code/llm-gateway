@@ -155,7 +155,7 @@ def test_authenticator_matches_only_exact_keys() -> None:
 def test_non_ascii_keys_match_utf8_and_latin1_header_bytes() -> None:
     auth = KeyAuthenticator({"alice": "clé"})
     # Servers decode header bytes as Latin-1, whatever the client encoded.
-    assert auth.authenticate("clé".encode("utf-8").decode("latin-1")) == "alice"
+    assert auth.authenticate("clé".encode().decode("latin-1")) == "alice"
     assert auth.authenticate("clé") == "alice"
     assert auth.authenticate("cle") is None
     assert auth.authenticate("cl\u20ac") is None
