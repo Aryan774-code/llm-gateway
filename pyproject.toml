@@ -1,15 +1,31 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-gateway"
-version = "0.1.0"
+dynamic = ["version"]
 description = "A small FastAPI gateway that puts one internal API in front of LLM providers, with auth, rate limiting, caching and usage accounting."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Aryan774-code" }]
+keywords = ["llm", "gateway", "fastapi", "rate-limiting", "proxy"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+    "Typing :: Typed",
+]
 dependencies = [
     "fastapi>=0.115",
     "pydantic>=2",
@@ -20,14 +36,35 @@ dependencies = [
 anthropic = ["anthropic>=2.25"]
 dev = [
     "pytest>=8",
+    "pytest-cov>=5",
     "httpx2>=2",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "build>=1.2",
+    "twine>=6.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Aryan774-code/llm-gateway"
+Repository = "https://github.com/Aryan774-code/llm-gateway"
+Issues = "https://github.com/Aryan774-code/llm-gateway/issues"
+Changelog = "https://github.com/Aryan774-code/llm-gateway/blob/main/CHANGELOG.md"
 
 [project.scripts]
 llm-gateway = "llm_gateway.__main__:main"
 
+[tool.setuptools.dynamic]
+version = { attr = "llm_gateway.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+llm_gateway = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
 
 [[tool.mypy.overrides]]
 # Optional extra, imported lazily; not installed for development.
