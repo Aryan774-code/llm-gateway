@@ -25,6 +25,7 @@ from .metrics import CONTENT_TYPE, GatewayMetrics
 from .middleware import BodyLimitMiddleware, request_context_middleware
 from .providers import Provider, ProviderError, ProviderMessage, ProviderRequest, build_provider
 from .providers.base import ProviderResult
+from .proxy import client_address
 from .ratelimit import TokenBucketLimiter
 from .schemas import BudgetStatus, ChatRequest, ChatResponse, ModelUsage, Usage, UsageResponse
 from .usage import UsageStore, month_bounds
@@ -150,6 +151,7 @@ def create_app(
             clock=clock,
             max_buckets=_AUTH_FAILURE_SOURCES,
         )
+    auth_lock = threading.Lock()
     usage_store = UsageStore(settings.db_path, clock=wall_clock)
     prune_lock = threading.Lock()
     next_prune = -math.inf
@@ -213,9 +215,21 @@ def create_app(
         tokens left is refused with ``429`` before its key is even looked at,
         which bounds how fast keys can be guessed.
         """
-        source = request.client.host if request.client else "unknown"
-        if auth_failures is not None:
-            state = auth_failures.peek(source)
+        if auth_failures is None:
+            name = checker.authenticate(presented)
+        else:
+            source = client_address(
+                request.client.host if request.client else None,
+                request.headers.getlist("x-forwarded-for"),
+                settings.trusted_proxies,
+            )
+            # One key is looked at at a time. Otherwise a burst of guesses would
+            # all pass the "any allowance left?" test before any was counted.
+            with auth_lock:
+                state = auth_failures.peek(source)
+                name = checker.authenticate(presented) if state.allowed else None
+                if state.allowed and name is None:
+                    auth_failures.check(source)
             if not state.allowed:
                 metrics.auth_failures.inc("locked_out")
                 logger.warning("auth.locked_out", extra={"source": source})
@@ -224,10 +238,7 @@ def create_app(
                     detail="Too many failed authentication attempts",
                     headers=_retry_after_header(state.retry_after),
                 )
-        name = checker.authenticate(presented)
         if name is None:
-            if auth_failures is not None:
-                auth_failures.check(source)
             metrics.auth_failures.inc("invalid_key")
             raise HTTPException(
                 status_code=401,

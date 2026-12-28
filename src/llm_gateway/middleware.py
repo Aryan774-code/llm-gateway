@@ -89,6 +89,18 @@ class BodyLimitMiddleware:
         self.app = app
         self.max_bytes = max_bytes
 
+    def _over_limit(self, digits: str) -> bool:
+        """Compare a declared length with the limit without converting absurd ones.
+
+        ``int()`` refuses strings of more than a few thousand digits, so a very
+        long number is judged by its length alone.
+        """
+        digits = digits.lstrip("0")
+        limit = str(self.max_bytes)
+        if len(digits) != len(limit):
+            return len(digits) > len(limit)
+        return int(digits) > self.max_bytes
+
     async def _refuse(self, scope: Scope, receive: Receive, send: Send) -> None:
         response = JSONResponse(
             status_code=413,
@@ -104,7 +116,7 @@ class BodyLimitMiddleware:
         for name, value in scope.get("headers", ()):
             if name == b"content-length":
                 declared = value.decode("latin-1").strip()
-                if declared.isascii() and declared.isdigit() and int(declared) > self.max_bytes:
+                if declared.isascii() and declared.isdigit() and self._over_limit(declared):
                     await self._refuse(scope, receive, send)
                     return
         received = 0

@@ -12,6 +12,7 @@ import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from ipaddress import IPv4Network, IPv6Network, ip_network
 
 DEFAULT_MODEL = "claude-sonnet-5-6"
 CACHE_SCOPES = ("client", "shared")
@@ -143,6 +144,79 @@ def parse_prices(raw: str) -> dict[str, tuple[float, float]]:
     return prices
 
 
+def parse_trusted_proxies(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
+    """Parse ``GATEWAY_TRUSTED_PROXIES``: comma-separated addresses or CIDR networks.
+
+    Host names are not accepted: the list is compared with connection addresses
+    on every request and must not depend on a DNS answer.
+    """
+    networks: list[IPv4Network | IPv6Network] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ip_network(item))
+        except ValueError:
+            raise ConfigError(
+                "GATEWAY_TRUSTED_PROXIES entries must be IP addresses or networks such as"
+                f" 10.0.0.5 or 10.0.0.0/24, got {item[:64]!r}"
+            ) from None
+    return tuple(networks)
+
+
+#: Every variable ``Settings.from_env`` reads.
+VARIABLES = (
+    "ANTHROPIC_API_KEY",
+    "GATEWAY_API_KEYS",
+    "GATEWAY_AUTH_FAILURE_LIMIT",
+    "GATEWAY_AUTH_FAILURE_WINDOW_SECONDS",
+    "GATEWAY_CACHE_MAX_ENTRIES",
+    "GATEWAY_CACHE_SCOPE",
+    "GATEWAY_CACHE_TTL_SECONDS",
+    "GATEWAY_DB_PATH",
+    "GATEWAY_DOCS",
+    "GATEWAY_EFFORT",
+    "GATEWAY_KEY_MODELS",
+    "GATEWAY_KEY_MONTHLY_TOKENS",
+    "GATEWAY_LOG_LEVEL",
+    "GATEWAY_MAX_BODY_BYTES",
+    "GATEWAY_MAX_TOKENS",
+    "GATEWAY_METRICS_TOKEN",
+    "GATEWAY_MODEL",
+    "GATEWAY_MODELS",
+    "GATEWAY_PRICES",
+    "GATEWAY_PROVIDER",
+    "GATEWAY_RATE_LIMIT_CAPACITY",
+    "GATEWAY_RATE_LIMIT_REFILL_PER_SEC",
+    "GATEWAY_REFUSAL_FALLBACK",
+    "GATEWAY_TRUSTED_PROXIES",
+    "GATEWAY_UPSTREAM_MAX_RETRIES",
+    "GATEWAY_UPSTREAM_TIMEOUT_SECONDS",
+    "GATEWAY_USAGE_RETENTION_DAYS",
+)
+
+
+def _require_text(env: Mapping[str, str]) -> None:
+    """Refuse values that are not usable text, without repeating them.
+
+    A byte in the environment that is not UTF-8 reaches Python as a lone
+    surrogate, which cannot be hashed, logged as JSON or sent anywhere. A NUL
+    cannot be part of a file name. Either used to surface later as a traceback.
+    """
+    for name in VARIABLES:
+        value = env.get(name)
+        if value is None:
+            continue
+        if "\x00" in value:
+            raise ConfigError(f"{name} contains a NUL character")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            # ``from None``: the original error carries the whole value, which may be a secret.
+            raise ConfigError(f"{name} is not valid UTF-8") from None
+
+
 def _flag(env: Mapping[str, str], name: str) -> bool:
     raw = env.get(name, "").strip().lower()
     if raw in _TRUE:
@@ -208,6 +282,7 @@ class Settings:
     models: frozenset[str] = frozenset()
     prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)
     usage_retention_days: int | None = None
+    trusted_proxies: tuple[IPv4Network | IPv6Network, ...] = ()
 
     def __post_init__(self) -> None:
         if self.log_level not in LOG_LEVELS:
@@ -251,6 +326,7 @@ class Settings:
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         """Build settings from ``env`` (defaults to ``os.environ``)."""
         env = os.environ if env is None else env
+        _require_text(env)
         provider = env.get("GATEWAY_PROVIDER", "mock").strip().lower() or "mock"
         if provider not in PROVIDERS:
             raise ConfigError(
@@ -297,4 +373,5 @@ class Settings:
                 if retention
                 else None
             ),
+            trusted_proxies=parse_trusted_proxies(env.get("GATEWAY_TRUSTED_PROXIES", "")),
         )
