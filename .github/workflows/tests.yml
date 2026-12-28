@@ -2,21 +2,142 @@ name: tests
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.13"]
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          allow-prereleases: true
       - name: Install
         run: python -m pip install -e ".[dev]"
-      - name: Run tests
-        run: python -m pytest
+      - name: Run tests with coverage
+        # Measured at 98%; the floor sits two points below.
+        run: python -m pytest --cov=llm_gateway --cov-report=term-missing --cov-fail-under=96
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Ruff
+        run: ruff check .
+
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Mypy
+        run: mypy src
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install build tools
+        run: python -m pip install build twine
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Check metadata
+        run: twine check dist/*
+      - name: Wheel ships the py.typed marker
+        run: python -m zipfile -l dist/*.whl | grep -q "llm_gateway/py.typed"
+
+  anthropic-sdk:
+    # The Anthropic adapter against the real SDK's exception classes. No network
+    # call is made and no API key is needed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install with the anthropic extra
+        run: python -m pip install -e ".[dev,anthropic]"
+      - name: Run the adapter tests
+        env:
+          # Makes a missing SDK an error, so this job cannot pass by skipping.
+          LLM_GATEWAY_REQUIRE_ANTHROPIC: "1"
+        run: python -m pytest tests/test_anthropic_sdk_errors.py tests/test_anthropic_provider.py -rs
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t llm-gateway:ci .
+      - name: Start it on the default port and on another one
+        run: |
+          docker run -d --name gw-default -p 8000:8000 \
+            -e GATEWAY_API_KEYS="ci:ci-secret" llm-gateway:ci
+          docker run -d --name gw-other -p 9000:9000 \
+            -e GATEWAY_PORT=9000 -e GATEWAY_API_KEYS="ci:ci-secret" llm-gateway:ci
+      - name: Curl /healthz
+        run: |
+          for port in 8000 9000; do
+            ok=""
+            for attempt in $(seq 1 30); do
+              if curl -fsS "http://127.0.0.1:${port}/healthz"; then ok=1; break; fi
+              sleep 1
+            done
+            test -n "$ok" || { echo "no answer on port ${port}"; exit 1; }
+            echo
+          done
+      - name: A chat request works and usage is written to /data
+        run: |
+          curl -fsS -X POST http://127.0.0.1:8000/v1/chat \
+            -H "Authorization: Bearer ci-secret" -H "Content-Type: application/json" \
+            -d '{"messages":[{"role":"user","content":"hello from CI"}]}'
+          echo
+          curl -fsS http://127.0.0.1:8000/v1/usage -H "Authorization: Bearer ci-secret" \
+            | grep -q '"requests":1'
+      - name: The image's own health check passes on both ports
+        run: |
+          for name in gw-default gw-other; do
+            status=""
+            for attempt in $(seq 1 90); do
+              status=$(docker inspect --format '{{.State.Health.Status}}' "$name")
+              if [ "$status" = "healthy" ]; then break; fi
+              sleep 1
+            done
+            echo "$name: $status"
+            test "$status" = "healthy"
+          done
+      - name: Container logs
+        if: always()
+        run: |
+          docker logs gw-default || true
+          docker logs gw-other || true
