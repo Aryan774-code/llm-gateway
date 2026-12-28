@@ -1,0 +1,79 @@
+"""In-memory response cache keyed on a hash of the request."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from typing import Generic, TypeVar
+
+from .providers.base import ProviderRequest
+
+V = TypeVar("V")
+
+
+def request_hash(provider: str, model: str, request: ProviderRequest) -> str:
+    """Return a stable SHA-256 hex digest identifying a provider request.
+
+    The payload is serialised as canonical JSON (sorted keys, fixed
+    separators) so logically equal requests always hash the same.
+    """
+    payload = {
+        "provider": provider,
+        "model": model,
+        "max_tokens": request.max_tokens,
+        "messages": [[m.role, m.content] for m in request.messages],
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class TTLCache(Generic[V]):
+    """A small thread-safe cache with per-entry expiry and a size bound.
+
+    Entries expire ``ttl_seconds`` after they are stored. When the cache is
+    full the oldest entry is evicted. A TTL of ``0`` disables caching.
+    """
+
+    def __init__(
+        self,
+        ttl_seconds: float,
+        max_entries: int = 1024,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be at least 1")
+        self.ttl_seconds = float(ttl_seconds)
+        self.max_entries = max_entries
+        self._clock = clock
+        self._entries: OrderedDict[str, tuple[float, V]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def get(self, key: str) -> V | None:
+        """Return the cached value for ``key``, or ``None`` if absent or expired."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if self._clock() >= expires_at:
+                del self._entries[key]
+                return None
+            return value
+
+    def set(self, key: str, value: V) -> None:
+        """Store ``value`` under ``key`` for ``ttl_seconds``."""
+        if self.ttl_seconds <= 0:
+            return
+        with self._lock:
+            self._entries.pop(key, None)
+            self._entries[key] = (self._clock() + self.ttl_seconds, value)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
