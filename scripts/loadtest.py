@@ -32,7 +32,8 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -102,12 +103,21 @@ async def run_jobs(
     return [r for r in responses if r is not None], latencies, elapsed
 
 
-def make_client(settings: Settings, provider: MockProvider) -> httpx2.AsyncClient:
-    app = create_app(settings, provider=provider)  # type: ignore[arg-type]
-    return httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app, client=("192.0.2.1", 50000)),
-        base_url="http://gateway.test",
-    )
+@asynccontextmanager
+async def gateway(settings: Settings, provider: MockProvider) -> AsyncIterator[httpx2.AsyncClient]:
+    """An HTTP client wired straight into a fresh application.
+
+    The application's limiters read ``time.perf_counter``, the clock the phases
+    time themselves with, so "allowed in this many seconds" can be checked
+    exactly. The usage database is closed afterwards so its file can be removed.
+    """
+    app = create_app(settings, provider=provider, clock=time.perf_counter)  # type: ignore[arg-type]
+    transport = httpx2.ASGITransport(app=app, client=("192.0.2.1", 50000))
+    try:
+        async with httpx2.AsyncClient(transport=transport, base_url="http://gateway.test") as client:
+            yield client
+    finally:
+        app.state.usage_store.close()
 
 
 def bearer(secret: str) -> dict[str, str]:
@@ -133,7 +143,7 @@ async def throughput_phase(args: argparse.Namespace, db: str) -> dict[str, Any]:
     plan = [
         (rng.choice(names), rng.randrange(distinct_per_client)) for _ in range(args.requests)
     ]
-    async with make_client(settings, provider) as client:
+    async with gateway(settings, provider) as client:
         jobs = [
             lambda name=name, number=number: client.post(  # type: ignore[misc]
                 "/v1/chat", json=prompt(number), headers=bearer(keys[name])
@@ -191,7 +201,7 @@ async def rate_limit_phase(args: argparse.Namespace, db: str) -> dict[str, Any]:
         rate_limit_refill_per_sec=refill,
         cache_ttl_seconds=0.0,
     )
-    async with make_client(settings, provider) as client:
+    async with gateway(settings, provider) as client:
         jobs = [
             lambda number=number: client.post(  # type: ignore[misc]
                 "/v1/chat", json=prompt(number), headers=bearer("secret-one")
@@ -241,7 +251,7 @@ async def budget_phase(args: argparse.Namespace, db: str) -> dict[str, Any]:
         cache_ttl_seconds=0.0,
         key_monthly_tokens={"capped": budget},
     )
-    async with make_client(settings, provider) as client:
+    async with gateway(settings, provider) as client:
         jobs = [
             lambda number=number: client.post(  # type: ignore[misc]
                 "/v1/chat", json=prompt(number), headers=bearer("secret-capped")
@@ -294,7 +304,7 @@ async def failed_login_phase(args: argparse.Namespace, db: str) -> dict[str, Any
         auth_failure_limit=limit,
         auth_failure_window_seconds=window,
     )
-    async with make_client(settings, CountingProvider()) as client:
+    async with gateway(settings, CountingProvider()) as client:
         jobs = [
             lambda number=number: client.get(  # type: ignore[misc]
                 "/v1/usage", headers=bearer(f"guess-{number}")

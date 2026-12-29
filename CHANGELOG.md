@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.3.0 - 2026-12-29
+
+### Behaviour changes to check before upgrading
+
+- **`X-Forwarded-For` is ignored unless you list the proxy.** `llm-gateway` used to leave
+  uvicorn's default in place, which believed the header on connections from `127.0.0.1`.
+  That is now off. If a reverse proxy on the same machine relied on it, set
+  `GATEWAY_TRUSTED_PROXIES=127.0.0.1` (and `::1` if it connects over IPv6).
+- **The usage database is opened in write-ahead-logging mode.** Two more files,
+  `<name>-wal` and `<name>-shm`, sit beside it while the gateway runs; back up all three
+  together. A power cut or operating-system crash can lose the last few usage rows (a
+  crash of the gateway cannot). Existing databases are converted when first opened and
+  can still be read by 0.2.0.
+- **More start-up problems are one line and exit code 2** instead of a traceback: a port
+  outside 0 to 65535, a usage database that cannot be opened, the `anthropic` provider
+  without its package, and any setting that is not valid UTF-8 or contains a NUL.
+- The usage database file is now created when the command starts, before the server does.
+
+### Added
+
+- `GATEWAY_TRUSTED_PROXIES`: IP addresses or networks of reverse proxies whose
+  `X-Forwarded-For` entry is believed by the failed-login limit, so callers behind a proxy
+  are counted separately. Empty by default. Only the entry a trusted proxy appended is
+  used; anything the caller wrote itself is not.
+- `scripts/loadtest.py`: an in-process load test against the mock provider that reports
+  requests per second, latency percentiles and the cache hit rate, and checks that the
+  rate limit, a token budget and the failed-login limit hold under concurrency. One run's
+  figures are in the README.
+- Property-based tests (hypothesis) for settings parsing, the rate limiter, the cache key,
+  request validation and the proxy rule, with a derandomised profile so runs are repeatable.
+- `docs/tutorial.md`, `docs/reference.md`, `docs/troubleshooting.md`, `SECURITY.md` and
+  `CONTRIBUTING.md`. The README is shorter and links to them. The `curl` examples in the
+  README and tutorial are replayed by the tests.
+- A release workflow: pushing a `v*` tag builds the wheel and sdist and attaches them to
+  a GitHub Release. The README has an "Install a release" section.
+
+### Changed
+
+- Throughput with a file database roughly doubled on the development machine (about 345
+  to between 630 and 700 requests a second in the load test), because a usage row no longer waits
+  for a disk sync.
+- The hint for a missing `anthropic` package no longer suggests installing `llm-gateway`
+  by name from PyPI, where this project is not published.
+- CI: failing tests are annotated on the run page, the coverage floor applies on Linux
+  only, and `actions/checkout` and `actions/setup-python` are on their current major
+  versions.
+
+### Fixed
+
+- Bad keys sent at the same time were each checked before any of them had been counted,
+  so a burst could try more keys than `GATEWAY_AUTH_FAILURE_LIMIT` allows. Keys are now
+  looked at one at a time.
+- A `Content-Length` header of more than 4,300 digits was answered with `500` instead of
+  `413`.
+- `GATEWAY_METRICS_TOKEN` (and other settings) holding bytes that are not UTF-8 crashed
+  start-up with an encoding traceback.
+
 ## 0.2.0 - 2026-12-29
 
 ### Behaviour changes to check before upgrading

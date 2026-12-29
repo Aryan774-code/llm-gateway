@@ -1,6 +1,6 @@
 """Optional provider backed by the Anthropic Messages API.
 
-Requires the ``anthropic`` extra (``pip install "llm-gateway[anthropic]"``).
+Requires the ``anthropic`` extra (``pip install -e ".[anthropic]"`` from a clone).
 The SDK is imported lazily so the rest of the gateway works without it.
 """
 
@@ -31,7 +31,7 @@ def _build_client(timeout: float, max_retries: int) -> Any:
     except ImportError as exc:
         raise ConfigError(
             "The 'anthropic' package is not installed. "
-            'Install it with: pip install "llm-gateway[anthropic]"'
+            'Install it with: pip install "anthropic>=2.25"'
         ) from exc
     # The key is passed explicitly so the client never falls back to some
     # other ambient credential.
