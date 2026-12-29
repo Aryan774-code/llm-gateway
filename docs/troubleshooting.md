@@ -68,6 +68,23 @@ Read `loc` in the answer: it is the path to the field. Usual causes are an unkno
 PowerShell and `cmd.exe` single quotes do not protect double quotes the way they do in
 bash; put the body in a file and use `curl -d @body.json`.
 
+**The Anthropic SDK raises `PermissionDeniedError` for a model name**
+The gateway only answers for models it offers. Add the name the program asks for to
+`GATEWAY_MODELS`. With the mock provider any listed name is answered by the mock.
+
+**The Anthropic SDK seems to hang on a `429`**
+It waits as long as `retry-after` says, then retries (twice by default). A rate-limit
+refusal means a wait of a few seconds. Pass `max_retries=0` to see the error at once.
+
+**The gateway calls itself, or answers `502`/`503` with the `anthropic` provider**
+`ANTHROPIC_BASE_URL` is set in the gateway's own environment, so its upstream calls go to
+that address. Unset it there; set it only for the programs that call the gateway.
+
+**A streamed reply arrives all at once**
+Either it was a cache hit (`X-Cache: HIT`; send `X-Gateway-Cache: bypass`), or a proxy in
+between is buffering. The gateway sends `X-Accel-Buffering: no` and `Cache-Control:
+no-cache`; check the proxy's own buffering setting.
+
 **`413 Request body is larger than ... bytes`**
 Raise `GATEWAY_MAX_BODY_BYTES`.
 

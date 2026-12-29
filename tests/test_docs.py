@@ -19,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import llm_gateway
-from llm_gateway.__main__ import build_parser
+from llm_gateway.__main__ import build_parser, subcommand_parsers
 from llm_gateway.app import create_app
 from llm_gateway.config import VARIABLES, Settings
 
@@ -34,6 +34,8 @@ DOCS = [
     TUTORIAL,
     REFERENCE,
     ROOT / "docs" / "troubleshooting.md",
+    ROOT / "docs" / "integration.md",
+    ROOT / "docs" / "claude-base-url.md",
     ROOT / "SECURITY.md",
     ROOT / "CONTRIBUTING.md",
 ]
@@ -171,6 +173,8 @@ def test_readme_links_to_every_document_and_stays_short() -> None:
         "docs/tutorial.md",
         "docs/reference.md",
         "docs/troubleshooting.md",
+        "docs/integration.md",
+        "docs/claude-base-url.md",
         "SECURITY.md",
         "CONTRIBUTING.md",
     ):
@@ -178,6 +182,8 @@ def test_readme_links_to_every_document_and_stays_short() -> None:
         assert (ROOT / target).is_file()
     assert len(text.splitlines()) <= 330
     assert "releases" in text and "Do not `pip install llm-gateway` by name" in text
+    assert "## Stability" in text and "0.4.x" in text
+    assert "tested against local stubs only" in " ".join(text.split())
 
 
 def test_relative_links_and_anchors_resolve() -> None:
@@ -201,9 +207,40 @@ def test_relative_links_and_anchors_resolve() -> None:
 
 def test_every_command_line_option_is_in_the_reference() -> None:
     reference = read(REFERENCE)
-    for action in build_parser()._actions:
-        for option in action.option_strings:
-            assert f"`{option}" in reference, f"{option} is missing from docs/reference.md"
+    parser = build_parser()
+    commands = subcommand_parsers(parser)
+    assert set(commands) == {"check", "usage"}
+    for name, command in {"": parser, **commands}.items():
+        if name:
+            assert f"| `{name}` |" in reference, f"command {name} has no row in the reference"
+        for action in command._actions:
+            for option in action.option_strings:
+                assert f"`{option}" in reference, f"{option} is missing from docs/reference.md"
+
+
+def test_the_integration_page_covers_every_command_endpoint_and_exit_code() -> None:
+    from llm_gateway.__main__ import ENDPOINTS, EXIT_INPUT, EXIT_OK, EXIT_USAGE
+
+    page = read(ROOT / "docs" / "integration.md")
+    for name, command in subcommand_parsers(build_parser()).items():
+        assert f"llm-gateway {name}" in page, name
+        for action in command._actions:
+            for option in action.option_strings:
+                if option not in ("-h", "--help"):
+                    assert option in page, f"{name} {option} is missing from the integration page"
+    for endpoint in ENDPOINTS:
+        if endpoint != "/metrics":
+            assert f"{endpoint}`" in page, endpoint
+    for code in (EXIT_OK, EXIT_INPUT, EXIT_USAGE):
+        assert f"| `{code}` |" in page
+
+
+def test_the_base_url_page_names_every_sibling_tool_and_the_setting() -> None:
+    page = read(ROOT / "docs" / "claude-base-url.md")
+    for tool in ("docuquery-rag", "llm-eval-bench", "mini-agent", "inbox-triage"):
+        assert f"| `{tool}` |" in page, tool
+    assert page.count("ANTHROPIC_BASE_URL") >= 6
+    assert "only been run against local stand-ins" in page
 
 
 def test_every_load_script_option_is_in_the_reference() -> None:

@@ -160,6 +160,7 @@ def test_usage_is_tracked_per_key(client: TestClient) -> None:
                 "output_tokens": 5,
             }
         ],
+        "schema_version": 1,
     }
     bob = client.get("/v1/usage", headers=BOB).json()
     assert bob["requests"] == 1

@@ -5,18 +5,22 @@ ASGI application through ``httpx2.ASGITransport``. The figures therefore show
 what the gateway's own code costs (authentication, rate limiting, cache,
 SQLite usage rows, metrics, JSON), not what uvicorn or a network would add.
 
-Four phases, each against a fresh application and a fresh SQLite file:
+Five phases, each against a fresh application and a fresh SQLite file:
 
 1. throughput: several clients send a mix of new and repeated prompts;
 2. rate limit: one client sends far more than its bucket allows;
 3. budget: one client with a monthly token budget sends far more than it covers;
-4. failed logins: one address sends a burst of bad keys.
+4. failed logins: one address sends a burst of bad keys;
+5. streaming: one client streams replies from ``POST /v1/messages`` while the
+   provider pauses before every word; the time to the first event and the
+   total time are reported beside the same replies fetched whole.
 
 Each phase checks its numbers against what the settings promise and the script
 exits with status 1 if any check fails.
 
     python scripts/loadtest.py
     python scripts/loadtest.py --requests 20000 --concurrency 64 --json
+    python scripts/loadtest.py --only streaming --stream-requests 500
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -52,8 +56,8 @@ TOKENS_PER_REQUEST = 23
 class CountingProvider(MockProvider):
     """The mock provider with a thread-safe call count and an optional delay."""
 
-    def __init__(self, delay_seconds: float = 0.0) -> None:
-        super().__init__()
+    def __init__(self, delay_seconds: float = 0.0, stream_delay_seconds: float = 0.0) -> None:
+        super().__init__(stream_delay_seconds=stream_delay_seconds)
         self._delay = delay_seconds
         self._count_lock = threading.Lock()
         self.count = 0
@@ -334,11 +338,170 @@ async def failed_login_phase(args: argparse.Namespace, db: str) -> dict[str, Any
     }
 
 
+#: Words the mock provider writes for one ``prompt()``, one stream event each.
+WORDS_PER_REPLY = 13
+
+
+async def stream_once(
+    app: Any, body: bytes, secret: str
+) -> tuple[int, float, float, bytes]:
+    """Send one request straight into the ASGI app; time its first and last body bytes.
+
+    ``httpx2.ASGITransport`` hands a response over only when it is complete,
+    which would hide exactly what this phase measures, so the application is
+    called directly. Returns the status, seconds to the first body bytes,
+    seconds to the end, and the body.
+    """
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/messages",
+        "raw_path": b"/v1/messages",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"gateway.test"),
+            (b"x-api-key", secret.encode()),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(body)).encode()),
+        ],
+        "client": ("192.0.2.1", 50000),
+        "server": ("gateway.test", 80),
+    }
+    finished = asyncio.Event()
+    request_sent = False
+    status = 0
+    first: float | None = None
+    chunks: list[bytes] = []
+    started = time.perf_counter()
+
+    async def receive() -> MutableMapping[str, Any]:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        # The client stays connected until the whole reply has been written.
+        await finished.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        nonlocal status, first
+        if message["type"] == "http.response.start":
+            status = message["status"]
+        elif message["type"] == "http.response.body" and message.get("body"):
+            if first is None:
+                first = time.perf_counter() - started
+            chunks.append(message["body"])
+
+    try:
+        await app(scope, receive, send)
+    finally:
+        finished.set()
+    total = time.perf_counter() - started
+    return status, total if first is None else first, total, b"".join(chunks)
+
+
+def _milliseconds(values: list[float]) -> dict[str, float]:
+    ordered = sorted(values)
+    return {
+        "p50": round(percentile(ordered, 0.50) * 1000, 2),
+        "p90": round(percentile(ordered, 0.90) * 1000, 2),
+        "p99": round(percentile(ordered, 0.99) * 1000, 2),
+        "max": round(ordered[-1] * 1000, 2),
+    }
+
+
+async def streaming_phase(args: argparse.Namespace, db: str) -> dict[str, Any]:
+    count = args.stream_requests
+    delay = args.stream_delay_ms / 1000
+    secret = "secret-stream"
+
+    def settings(path: str) -> Settings:
+        return Settings(
+            api_keys={"stream": secret},
+            db_path=path,
+            log_level="ERROR",
+            rate_limit_capacity=float(count + 10),
+            # Every prompt is different, so the cache plays no part.
+            cache_ttl_seconds=0.0,
+        )
+
+    def body(number: int, stream: bool) -> bytes:
+        payload = {"model": "mock-1", "max_tokens": 1024, "stream": stream, **prompt(number)}
+        return json.dumps(payload).encode()
+
+    async def run(provider: CountingProvider, path: str, stream: bool) -> dict[str, Any]:
+        app = create_app(settings(path), provider=provider, clock=time.perf_counter)  # type: ignore[arg-type]
+        results: list[tuple[int, float, float, bytes]] = []
+        position = 0
+
+        async def worker() -> None:
+            nonlocal position
+            while position < count:
+                number = position
+                position += 1
+                results.append(await stream_once(app, body(number, stream), secret))
+
+        try:
+            started = time.perf_counter()
+            await asyncio.gather(*(worker() for _ in range(args.concurrency)))
+            elapsed = time.perf_counter() - started
+            usage = app.state.usage_store.totals("stream")
+        finally:
+            app.state.usage_store.close()
+        return {"results": results, "elapsed": elapsed, "usage": usage, "calls": provider.count}
+
+    streamed = await run(CountingProvider(stream_delay_seconds=delay), db, stream=True)
+    # The same replies fetched whole, from a provider that takes as long to
+    # write one as the streaming provider does: the wait for the first byte
+    # is then the wait for all of it.
+    whole_db = db if db == ":memory:" else f"{db}.whole"
+    whole = await run(
+        CountingProvider(delay_seconds=delay * WORDS_PER_REPLY), whole_db, stream=False
+    )
+    results = streamed["results"]
+    bodies = [text for _, _, _, text in results]
+    billed = sum(row.input_tokens + row.output_tokens for row in streamed["usage"])
+    checks = {
+        "every stream answered 200": all(status == 200 for status, _, _, _ in results),
+        "every stream ends with message_stop": all(
+            text.rstrip().endswith(b'data: {"type":"message_stop"}') for text in bodies
+        ),
+        "every stream carries one event per word": all(
+            text.count(b"event: content_block_delta") == WORDS_PER_REPLY for text in bodies
+        ),
+        "the first event arrives before the last": all(
+            first < total for _, first, total, _ in results
+        ),
+        "provider called once per stream": streamed["calls"] == count,
+        "usage rows = streams": sum(row.requests for row in streamed["usage"]) == count,
+        "billed tokens = streams x tokens per request": billed == count * TOKENS_PER_REQUEST,
+        "every whole reply answered 200": all(status == 200 for status, _, _, _ in whole["results"]),
+    }
+    return {
+        "requests": count,
+        "concurrency": args.concurrency,
+        "events_per_reply": WORDS_PER_REPLY,
+        "delay_per_word_ms": args.stream_delay_ms,
+        "seconds": round(streamed["elapsed"], 3),
+        "streams_per_second": round(count / streamed["elapsed"], 1),
+        "time_to_first_event_ms": _milliseconds([first for _, first, _, _ in results]),
+        "total_ms": _milliseconds([total for _, _, total, _ in results]),
+        "whole_reply_seconds": round(whole["elapsed"], 3),
+        "whole_reply_total_ms": _milliseconds([total for _, _, total, _ in whole["results"]]),
+        "checks": checks,
+    }
+
+
 PHASES: dict[str, Callable[[argparse.Namespace, str], Awaitable[dict[str, Any]]]] = {
     "throughput": throughput_phase,
     "rate_limit": rate_limit_phase,
     "budget": budget_phase,
     "failed_logins": failed_login_phase,
+    "streaming": streaming_phase,
 }
 
 
@@ -357,6 +520,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="pretend provider latency in the budget phase, to make requests overlap",
     )
     parser.add_argument("--seed", type=int, default=1, help="seed for the request mix")
+    parser.add_argument(
+        "--stream-requests", type=int, default=2000, help="replies in the streaming phase"
+    )
+    parser.add_argument(
+        "--stream-delay-ms",
+        type=float,
+        default=2.0,
+        help="pause before each streamed word, standing in for a model writing",
+    )
+    parser.add_argument(
+        "--only",
+        choices=sorted(PHASES),
+        action="append",
+        help="run only this phase; may be given more than once",
+    )
     parser.add_argument(
         "--memory-db", action="store_true", help="use an in-memory database, not a file"
     )
@@ -389,6 +567,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     phases: dict[str, Any] = {}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         for name, phase in PHASES.items():
+            if args.only and name not in args.only:
+                continue
             db = ":memory:" if args.memory_db else str(Path(folder) / f"{name}.db")
             phases[name] = await phase(args, db)
     return {
@@ -403,8 +583,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if min(args.requests, args.clients, args.concurrency, args.burst) < 1:
+    if min(args.requests, args.clients, args.concurrency, args.burst, args.stream_requests) < 1:
         print("loadtest: counts must be at least 1", file=sys.stderr)
+        return 2
+    if args.stream_delay_ms < 0:
+        print("loadtest: --stream-delay-ms must not be negative", file=sys.stderr)
         return 2
     report = asyncio.run(run(args))
     print(json.dumps(report, indent=2) if args.json else render(report))

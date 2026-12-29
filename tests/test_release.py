@@ -47,10 +47,10 @@ def test_version_matches_the_package(notes: ModuleType) -> None:
 def test_notes_are_the_current_changelog_section() -> None:
     result = run()
     assert result.returncode == 0
-    assert "GATEWAY_TRUSTED_PROXIES" in result.stdout
+    assert "POST /v1/messages" in result.stdout
     assert not result.stdout.startswith("## ")
     # Nothing from the previous release leaks in.
-    assert "## 0.2.0" not in result.stdout and "/redoc" not in result.stdout
+    assert "## 0.3.0" not in result.stdout and "GATEWAY_TRUSTED_PROXIES" not in result.stdout
 
 
 def test_section_extraction(notes: ModuleType) -> None:

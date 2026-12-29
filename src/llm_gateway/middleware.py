@@ -13,9 +13,13 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .logging_setup import LOGGER_NAME, request_id_var
+from .messages_api import error_body
 from .metrics import UNMATCHED_ROUTE, GatewayMetrics
 
 REQUEST_ID_HEADER = "X-Request-ID"
+#: The Anthropic-compatible endpoint. Errors on it use the Messages API shape,
+#: and its responses also carry the ``request-id`` header that API uses.
+MESSAGES_PATH = "/v1/messages"
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 logger = logging.getLogger(LOGGER_NAME)
@@ -45,11 +49,16 @@ async def request_context_middleware(
             response = await call_next(request)
         except Exception:
             logger.exception("request.unhandled_error")
-            response = JSONResponse(
-                status_code=500,
-                content={"detail": "Internal server error", "request_id": request_id},
-            )
+            content: dict[str, object] = {
+                "detail": "Internal server error",
+                "request_id": request_id,
+            }
+            if request.url.path == MESSAGES_PATH:
+                content = error_body(500, "Internal server error", request_id)
+            response = JSONResponse(status_code=500, content=content)
         response.headers[REQUEST_ID_HEADER] = request_id
+        if request.url.path == MESSAGES_PATH:
+            response.headers["request-id"] = request_id
         elapsed = time.perf_counter() - started
         # The router stores the matched route in the scope; its template is a
         # safe label, the raw path is not.
@@ -102,10 +111,12 @@ class BodyLimitMiddleware:
         return int(digits) > self.max_bytes
 
     async def _refuse(self, scope: Scope, receive: Receive, send: Send) -> None:
+        message = f"Request body is larger than {self.max_bytes} bytes"
+        content: dict[str, object] = {"detail": message}
+        if scope.get("path") == MESSAGES_PATH:
+            content = error_body(413, message)
         response = JSONResponse(
-            status_code=413,
-            content={"detail": f"Request body is larger than {self.max_bytes} bytes"},
-            headers={"Connection": "close"},
+            status_code=413, content=content, headers={"Connection": "close"}
         )
         await response(scope, receive, send)
 

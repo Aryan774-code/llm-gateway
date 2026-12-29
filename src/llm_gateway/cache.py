@@ -32,6 +32,9 @@ def request_hash(
         "max_tokens": request.max_tokens,
         "messages": [[m.role, m.content] for m in request.messages],
     }
+    if request.params is not None:
+        # A Messages request: everything the caller sent decides the answer.
+        payload["params"] = request.params
     if client is not None:
         payload["client"] = client
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)

@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_events (
@@ -167,3 +168,46 @@ class UsageStore:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+
+class UsageReadError(Exception):
+    """The usage database could not be read."""
+
+
+def read_usage(
+    path: str, *, since: float | None = None, client: str | None = None
+) -> dict[str, list[ModelTotals]]:
+    """Read usage totals per client straight from a database file, without changing it.
+
+    The file is opened read-only, so this is safe while a gateway is writing
+    to it and never creates a file. ``since`` (Unix seconds, inclusive) and
+    ``client`` narrow the result.
+
+    Raises:
+        UsageReadError: The file is missing, unreadable or not a usage database.
+    """
+    if path == ":memory:":
+        raise UsageReadError("an in-memory usage database cannot be read by another process")
+    try:
+        location = Path(path).resolve()
+        if not location.is_file():
+            raise UsageReadError(f"no usage database at {path!r}")
+        conn = sqlite3.connect(f"{location.as_uri()}?mode=ro", uri=True)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise UsageReadError(f"cannot open the usage database {path!r}: {exc}") from None
+    try:
+        rows = conn.execute(
+            "SELECT client, provider, model, COUNT(*), SUM(cached),"
+            " SUM(input_tokens), SUM(output_tokens)"
+            " FROM usage_events WHERE created_at >= ? AND (? IS NULL OR client = ?)"
+            " GROUP BY client, provider, model ORDER BY client, provider, model",
+            (-math.inf if since is None else since, client, client),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise UsageReadError(f"{path!r} is not a usage database: {exc}") from None
+    finally:
+        conn.close()
+    totals: dict[str, list[ModelTotals]] = {}
+    for name, *rest in rows:
+        totals.setdefault(name, []).append(ModelTotals(*rest))
+    return totals

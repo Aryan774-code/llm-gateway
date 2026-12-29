@@ -56,3 +56,140 @@ def test_good_configuration_starts_the_server(monkeypatch: pytest.MonkeyPatch) -
     main(["--port", "9001"])
     assert calls[0]["port"] == 9001
     assert calls[0]["host"] == "127.0.0.1"
+
+
+# --- commands -------------------------------------------------------------------
+
+
+def _run(argv: list[str]) -> int:
+    with pytest.raises(SystemExit) as excinfo:
+        main(argv)
+    return int(excinfo.value.code or 0)
+
+
+@pytest.fixture
+def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import os
+
+    for name in list(os.environ):
+        if name.startswith(("GATEWAY_", "ANTHROPIC_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GATEWAY_DB_PATH", str(tmp_path / "usage.db"))
+    monkeypatch.setenv("GATEWAY_API_KEYS", "bob:bob-secret-xyz,alice:alice-secret-xyz")
+    # Starting the server would be a bug in every test below.
+    monkeypatch.setattr("llm_gateway.__main__.uvicorn.run", lambda *a, **k: 1 / 0)
+
+
+def test_check_reports_the_configuration_without_starting(
+    clean_env: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    assert _run(["--host", "0.0.0.0", "--port", "9", "check", "--json"]) == 0
+    out = capsys.readouterr()
+    report = json.loads(out.out)
+    assert report["ok"] is True and (report["host"], report["port"]) == ("0.0.0.0", 9)
+    assert report["clients"] == ["alice", "bob"]
+    assert "/v1/messages" in report["endpoints"]
+    assert "secret" not in out.out + out.err
+
+    assert _run(["check"]) == 0
+    text = capsys.readouterr().out
+    assert "the configuration is usable" in text and "secret" not in text
+
+
+def test_check_fails_with_exit_code_2_and_json_on_stdout(
+    clean_env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    monkeypatch.setenv("GATEWAY_RATE_LIMIT_CAPACITY", "many")
+    assert _run(["check", "--json"]) == 2
+    out = capsys.readouterr()
+    report = json.loads(out.out)
+    assert report["ok"] is False and "GATEWAY_RATE_LIMIT_CAPACITY" in report["error"]
+    assert out.err.startswith("llm-gateway: configuration error: ")
+    assert _run(["check"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+def test_check_never_prints_a_key_even_in_an_error(
+    clean_env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secrets = ("alice-secret-xyz", "bare-secret-value", "metrics-token-secret", "sk-upstream-secret")
+    monkeypatch.setenv("GATEWAY_METRICS_TOKEN", "metrics-token-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-upstream-secret")
+    # A key list that is wrong in the way most likely to quote a secret, and
+    # one that works, with a key that has no name.
+    for keys, code in (
+        ("alice:alice-secret-xyz,bob:alice-secret-xyz", 2),
+        ("alice:alice-secret-xyz,bare-secret-value", 0),
+    ):
+        monkeypatch.setenv("GATEWAY_API_KEYS", keys)
+        for argv in (["check", "--json"], ["check"]):
+            assert _run(argv) == code
+            out = capsys.readouterr()
+            for secret in secrets:
+                assert secret not in out.out + out.err, secret
+
+
+def test_usage_command_reads_what_the_gateway_wrote(
+    clean_env: None, capsys: pytest.CaptureFixture[str], tmp_path
+) -> None:  # type: ignore[no-untyped-def]
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from llm_gateway import Settings, create_app
+
+    app = create_app(Settings.from_env())
+    with TestClient(app) as http:
+        body = {"messages": [{"role": "user", "content": "hello there"}]}
+        for key in ("alice-secret-xyz", "alice-secret-xyz", "bob-secret-xyz"):
+            assert http.post("/v1/chat", json=body, headers={"x-api-key": key}).status_code == 200
+        # Read while the gateway still has the file open.
+        assert _run(["usage", "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+    app.state.usage_store.close()
+    assert [c["client"] for c in report["clients"]] == ["alice", "bob"]
+    assert report["clients"][0]["requests"] == 2 and report["clients"][0]["cache_hits"] == 1
+    assert report["totals"] == {
+        "requests": 3, "cache_hits": 1, "input_tokens": 4, "output_tokens": 10,
+    }
+    assert report["database"] == str(tmp_path / "usage.db")
+
+    assert _run(["usage", "--client", "bob", "--since", "2026-01-01T00:00:00+00:00"]) == 0
+    table = capsys.readouterr().out
+    assert "bob" in table and "alice" not in table
+
+    assert _run(["usage", "--json", "--since", "2999-01-01"]) == 0
+    assert json.loads(capsys.readouterr().out)["clients"] == []
+    assert _run(["usage", "--since", "2999-01-01"]) == 0
+    assert capsys.readouterr().out.splitlines()[1].split() == ["TOTAL", "0", "0", "0", "0"]
+    # An offset is turned into UTC in the report.
+    assert _run(["usage", "--json", "--since", "2026-12-01T09:30:00+02:00"]) == 0
+    assert json.loads(capsys.readouterr().out)["since"] == "2026-12-01T07:30:00+00:00"
+
+
+def test_usage_command_input_errors_are_exit_code_1(
+    clean_env: None, capsys: pytest.CaptureFixture[str], tmp_path
+) -> None:  # type: ignore[no-untyped-def]
+    assert _run(["usage", "--json"]) == 1  # GATEWAY_DB_PATH names a file that is not there
+    out = capsys.readouterr()
+    assert out.out == "" and "usage.db" in out.err
+    assert not (tmp_path / "usage.db").exists()
+
+    other = tmp_path / "other.db"
+    import sqlite3
+
+    with sqlite3.connect(other) as connection:
+        connection.execute("CREATE TABLE unrelated (x)")
+    connection.close()
+    assert _run(["usage", "--db", str(other)]) == 1
+    assert "not a usage database" in capsys.readouterr().err
+
+    assert _run(["usage", "--db", str(tmp_path)]) == 1  # a folder
+    assert capsys.readouterr().out == ""
+
+    assert _run(["usage", "--since", "soon"]) == 2
+    assert _run(["usage", "--db", ":memory:"]) == 1

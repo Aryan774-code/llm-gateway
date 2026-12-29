@@ -35,7 +35,7 @@ folder. In a second terminal:
 
 ```
 $ llm-gateway --version
-llm-gateway 0.3.0
+llm-gateway 0.4.0
 ```
 
 ```
@@ -44,7 +44,7 @@ HTTP/1.1 200 OK
 content-type: application/json
 x-request-id: a16ac631a734490c99bfadf48055b7cd
 
-{"status":"ok","provider":"mock","version":"0.3.0"}
+{"status":"ok","provider":"mock","version":"0.4.0","schema_version":1}
 ```
 
 ## 2. Send a chat request
@@ -72,7 +72,7 @@ x-ratelimit-remaining: 3
 x-cache: MISS
 x-request-id: cb5109180c5f4dfcac46a28542d03efc
 
-{"id":"cb5109180c5f4dfcac46a28542d03efc","provider":"mock","model":"mock-1","content":"[mock] You said: What is a token bucket?","finish_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":8},"cached":false}
+{"id":"cb5109180c5f4dfcac46a28542d03efc","provider":"mock","model":"mock-1","content":"[mock] You said: What is a token bucket?","finish_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":8},"cached":false,"schema_version":1}
 ```
 
 ## 3. See the cache work
@@ -88,7 +88,7 @@ x-ratelimit-remaining: 2
 x-cache: HIT
 x-request-id: dd027222128442378b4c04a708c6f7b7
 
-{"id":"dd027222128442378b4c04a708c6f7b7","provider":"mock","model":"mock-1","content":"[mock] You said: What is a token bucket?","finish_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":8},"cached":true}
+{"id":"dd027222128442378b4c04a708c6f7b7","provider":"mock","model":"mock-1","content":"[mock] You said: What is a token bucket?","finish_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":8},"cached":true,"schema_version":1}
 ```
 
 ## 4. Ask for a model
@@ -97,7 +97,7 @@ x-request-id: dd027222128442378b4c04a708c6f7b7
 
 ```
 $ curl -s -X POST http://127.0.0.1:8765/v1/chat -H "Authorization: Bearer demo-secret-123" -d '{"messages":[{"role":"user","content":"hi"}],"model":"mock-2"}'
-{"id":"b28b3170e6964f808db64ea7a8614df3","provider":"mock","model":"mock-2","content":"[mock] You said: hi","finish_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":4},"cached":false}
+{"id":"b28b3170e6964f808db64ea7a8614df3","provider":"mock","model":"mock-2","content":"[mock] You said: hi","finish_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":4},"cached":false,"schema_version":1}
 ```
 
 A model that is not on the list is refused with `403`, and the provider is not called:
@@ -139,14 +139,14 @@ price, so `mock-2` is listed under `unpriced_models`:
 
 ```
 $ curl -s http://127.0.0.1:8765/v1/usage -H "Authorization: Bearer demo-secret-123"
-{"client":"demo","requests":3,"cache_hits":1,"input_tokens":6,"output_tokens":12,"by_model":[{"provider":"mock","model":"mock-1","requests":2,"cache_hits":1,"input_tokens":5,"output_tokens":8,"estimated_cost":0.00009},{"provider":"mock","model":"mock-2","requests":1,"cache_hits":0,"input_tokens":1,"output_tokens":4}],"estimated_cost":0.00009,"unpriced_models":["mock-2"]}
+{"client":"demo","requests":3,"cache_hits":1,"input_tokens":6,"output_tokens":12,"by_model":[{"provider":"mock","model":"mock-1","requests":2,"cache_hits":1,"input_tokens":5,"output_tokens":8,"estimated_cost":0.00009},{"provider":"mock","model":"mock-2","requests":1,"cache_hits":0,"input_tokens":1,"output_tokens":4}],"estimated_cost":0.00009,"unpriced_models":["mock-2"],"schema_version":1}
 ```
 
 `since` limits the totals to a window:
 
 ```
 $ curl -s "http://127.0.0.1:8765/v1/usage?since=2026-12-01" -H "Authorization: Bearer demo-secret-123"
-{"client":"demo","requests":3,"cache_hits":1,"input_tokens":6,"output_tokens":12,"by_model":[{"provider":"mock","model":"mock-1","requests":2,"cache_hits":1,"input_tokens":5,"output_tokens":8,"estimated_cost":0.00009},{"provider":"mock","model":"mock-2","requests":1,"cache_hits":0,"input_tokens":1,"output_tokens":4}],"since":"2026-12-01T00:00:00+00:00","estimated_cost":0.00009,"unpriced_models":["mock-2"]}
+{"client":"demo","requests":3,"cache_hits":1,"input_tokens":6,"output_tokens":12,"by_model":[{"provider":"mock","model":"mock-1","requests":2,"cache_hits":1,"input_tokens":5,"output_tokens":8,"estimated_cost":0.00009},{"provider":"mock","model":"mock-2","requests":1,"cache_hits":0,"input_tokens":1,"output_tokens":4}],"since":"2026-12-01T00:00:00+00:00","estimated_cost":0.00009,"unpriced_models":["mock-2"],"schema_version":1}
 ```
 
 ## 8. Scrape the metrics
@@ -219,8 +219,30 @@ It prints requests per second, latency percentiles, the cache hit rate and one `
 `FAIL` line per check, and exits with status 1 if any check fails. See
 [Load test](reference.md#load-test-script) for what it measures.
 
+## 11. Use it from the Anthropic SDK
+
+Start the gateway again. `POST /v1/messages` speaks the Anthropic Messages API, so the
+official SDK works against it once it is given the gateway's address and a gateway key.
+`mock-1` is the mock provider's model; `pip install -e ".[dev]"` installed the SDK.
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(base_url="http://127.0.0.1:8765", api_key="demo-secret-123")
+with client.messages.stream(
+    model="mock-1", max_tokens=100, messages=[{"role": "user", "content": "Hello there"}]
+) as stream:
+    for text in stream.text_stream:
+        print(text, end="", flush=True)
+```
+
+It prints `[mock] You said: Hello there`, one word at a time. `llm-gateway usage` in
+another terminal (with the same `GATEWAY_DB_PATH`) shows the request counted.
+[Use it as your Claude base URL](claude-base-url.md) covers the rest.
+
 ## Where next
 
 - [Reference](reference.md): every setting, endpoint, status code and command-line option.
+- [Integration](integration.md): JSON shapes, exit codes and the Python entry point.
 - [Troubleshooting](troubleshooting.md): the errors you are most likely to meet.
 - The Anthropic provider and Docker: see the [README](../README.md).

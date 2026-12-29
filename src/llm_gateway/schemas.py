@@ -6,6 +6,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+#: Version of the JSON shapes documented in ``docs/integration.md``. It changes
+#: only when a field is removed, renamed or changes meaning.
+SCHEMA_VERSION = 1
+
 
 class ChatMessage(BaseModel):
     """One message in a conversation."""
@@ -56,6 +60,7 @@ class ChatResponse(BaseModel):
     finish_reason: str
     usage: Usage
     cached: bool = False
+    schema_version: int = SCHEMA_VERSION
 
 
 class ModelUsage(BaseModel):
@@ -105,3 +110,4 @@ class UsageResponse(BaseModel):
     budget: BudgetStatus | None = Field(
         default=None, description="Present only when the key has a monthly budget."
     )
+    schema_version: int = SCHEMA_VERSION

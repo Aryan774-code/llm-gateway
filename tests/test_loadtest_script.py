@@ -27,7 +27,10 @@ def test_small_run_passes_every_check(
     loadtest: ModuleType, capsys: pytest.CaptureFixture[str]
 ) -> None:
     code = loadtest.main(
-        ["--requests", "300", "--burst", "150", "--concurrency", "16", "--json"]
+        [
+            "--requests", "300", "--burst", "150", "--concurrency", "16",
+            "--stream-requests", "40", "--json",
+        ]
     )
     report = json.loads(capsys.readouterr().out)
     failed = [
@@ -38,7 +41,15 @@ def test_small_run_passes_every_check(
     ]
     assert failed == []
     assert code == 0
-    assert set(report["phases"]) == {"throughput", "rate_limit", "budget", "failed_logins"}
+    assert set(report["phases"]) == {
+        "throughput", "rate_limit", "budget", "failed_logins", "streaming",
+    }
+    streaming = report["phases"]["streaming"]
+    assert streaming["requests"] == 40 and streaming["events_per_reply"] == 13
+    first, total = streaming["time_to_first_event_ms"], streaming["total_ms"]
+    assert 0 < first["p50"] < total["p50"]
+    # Twelve 2 ms pauses separate the first word from the last.
+    assert total["p50"] - first["p50"] > 12
     assert report["phases"]["throughput"]["requests"] == 300
     assert 0 < report["phases"]["throughput"]["cache_hit_rate"] < 1
 
@@ -60,3 +71,25 @@ def test_prompt_costs_what_the_script_assumes(loadtest: ModuleType) -> None:
 
 def test_bad_counts_are_refused(loadtest: ModuleType) -> None:
     assert loadtest.main(["--requests", "0"]) == 2
+    assert loadtest.main(["--stream-requests", "0"]) == 2
+    assert loadtest.main(["--stream-delay-ms", "-1"]) == 2
+
+
+def test_only_runs_the_named_phase(
+    loadtest: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = loadtest.main(
+        ["--only", "streaming", "--stream-requests", "8", "--stream-delay-ms", "0",
+         "--memory-db", "--json"]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0 and list(report["phases"]) == ["streaming"]
+    assert all(report["phases"]["streaming"]["checks"].values())
+
+
+def test_the_mock_writes_the_number_of_words_the_script_assumes(loadtest: ModuleType) -> None:
+    from llm_gateway.providers import MockProvider, ProviderMessage, ProviderRequest
+
+    text = loadtest.prompt(3)["messages"][0]["content"]
+    result = MockProvider().complete(ProviderRequest((ProviderMessage("user", text),), 1024))
+    assert len(result.content.split()) == loadtest.WORDS_PER_REPLY

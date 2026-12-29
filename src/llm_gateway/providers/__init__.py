@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 from ..config import ConfigError, Settings
-from .base import Provider, ProviderError, ProviderMessage, ProviderRequest, ProviderResult
+from .base import (
+    AsyncProvider,
+    Provider,
+    ProviderError,
+    ProviderMessage,
+    ProviderRequest,
+    ProviderResult,
+    StreamEvent,
+)
 from .mock import MockProvider
 
 __all__ = [
+    "AsyncProvider",
     "MockProvider",
     "Provider",
     "ProviderError",
     "ProviderMessage",
     "ProviderRequest",
     "ProviderResult",
+    "StreamEvent",
     "build_provider",
 ]
 

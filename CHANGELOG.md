@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.4.0 - 2026-12-29
+
+### Behaviour changes to check before upgrading
+
+- **`/healthz`, `POST /v1/chat` and `GET /v1/usage` answers have one more field,
+  `"schema_version": 1`.** A client that rejects unknown fields needs to allow it.
+- **A spent monthly budget's `429` now carries `x-should-retry: false`** beside
+  `Retry-After`. The Anthropic SDK sleeps for as long as `Retry-After` says before
+  retrying, which for a spent budget is the rest of the month; the header tells it not to.
+- **`GET /v1/usage?since=...+02:00` now works as typed.** An unescaped `+` in a URL
+  arrives as a space, so 0.3.0 answered `422` to the form its own reference showed. A
+  space before a trailing UTC offset is now read as the `+` it was.
+- **`llm-gateway check` and `llm-gateway usage` are now commands.** Running
+  `llm-gateway` with no command still starts the server.
+- **The `dev` extra installs the `anthropic` SDK**, because the tests use it. A plain
+  install still does not.
+- Custom providers: `ProviderRequest` and `ProviderResult` have new optional fields
+  (`params`; `blocks`, `stop_sequence`, `usage`). Code that builds them by keyword or
+  reads the old fields is unaffected.
+
+### Added
+
+- **`POST /v1/messages`: the Anthropic Messages API.** The gateway key is taken from
+  `x-api-key` or `Authorization: Bearer`, so an official Anthropic SDK pointed at the
+  gateway with `ANTHROPIC_BASE_URL` (or `base_url=`) works unchanged. Rate limits, model
+  rules, budgets, the cache and usage records apply as on `/v1/chat`. Errors use the
+  Messages shape (`401`, `403`, `400`, `413`, `429` with `retry-after`, `5xx`). Body fields
+  the gateway does not read (`tools`, `thinking`, `output_config` and so on) are passed to
+  the Anthropic provider as written, and its content blocks and usage come back unchanged.
+- **Streaming.** `"stream": true` on `/v1/messages` answers with server-sent events in the
+  Messages API's order. A streamed reply is billed from its final usage event; a client
+  that disconnects cancels the upstream call and is billed what had been reported; a
+  failure mid-stream reaches the client as an `error` event; only complete streams are
+  cached, and a cache hit is replayed as a well-formed stream. `/v1/chat` does not stream.
+- **An async provider interface**, `AsyncProvider`, beside `Provider`: an async
+  `stream(request)` that yields Messages stream events. The mock and Anthropic providers
+  implement it. A provider without it still answers streaming requests, in one burst.
+- `X-Gateway-Cache: bypass` request header on `/v1/messages`, to skip the cache once.
+- `llm-gateway check [--json]`: validate the configuration without starting the server.
+- `llm-gateway usage [--json] [--db PATH] [--client NAME] [--since WHEN]`: usage totals
+  for every client, read from the database file. Exit code `1` when it cannot be read.
+- `docs/integration.md`: the JSON shapes, exit codes and Python entry point that will not
+  change inside 0.4.x, each with a captured example that the tests check against real
+  output. `docs/claude-base-url.md`: using the gateway as a Claude base URL.
+- A small Python surface: `from llm_gateway import create_app, Settings, MockProvider,
+  read_usage`.
+- `gateway_streams_total{outcome}` metric; `stream` and `outcome` on `chat.completed` log
+  lines for streams.
+- `scripts/loadtest.py`: a streaming phase reporting time to first event and total time,
+  and `--stream-requests`, `--stream-delay-ms`, `--only`.
+- A "Stability" section in the README.
+
+### Fixed
+
+- `since` with a `+HH:MM` offset typed straight into the URL (see above).
+
+### Not verified
+
+- Nothing has been run against the live Anthropic API. The SDK-facing endpoint is tested
+  with the real `anthropic` SDK against the mock provider; the Anthropic provider,
+  including streaming, against a stand-in server inside the test process.
+- The four sibling tools named in `docs/claude-base-url.md` were not run against the gateway.
+
 ## 0.3.0 - 2026-12-29
 
 ### Behaviour changes to check before upgrading

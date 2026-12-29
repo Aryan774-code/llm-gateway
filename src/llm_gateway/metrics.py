@@ -139,8 +139,15 @@ class GatewayMetrics:
             "Tokens reported by the provider. Cache hits add nothing.",
             ("provider", "model", "type"),
         )
+        self.streams = Counter(
+            "gateway_streams_total",
+            "Streamed replies by how they ended.",
+            ("outcome",),
+        )
         for result in ("hit", "miss"):
             self.cache_lookups.inc(result, amount=0)
+        for outcome in ("completed", "replayed", "client_disconnected", "upstream_error", "error"):
+            self.streams.inc(outcome, amount=0)
         for result in ("invalid_key", "locked_out"):
             self.auth_failures.inc(result, amount=0)
 
@@ -154,6 +161,7 @@ class GatewayMetrics:
             self.rate_limited,
             self.auth_failures,
             self.tokens,
+            self.streams,
         ):
             lines += metric.render()
         return "\n".join(lines) + "\n"

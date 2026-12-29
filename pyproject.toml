@@ -39,6 +39,9 @@ dev = [
     "pytest-cov>=5",
     "hypothesis>=6.100",
     "httpx2>=2",
+    # The Messages endpoint is tested with the official client. A test
+    # dependency only: the gateway itself needs it just for the anthropic provider.
+    "anthropic>=2.25",
     "ruff>=0.6",
     "mypy>=1.11",
     "build>=1.2",

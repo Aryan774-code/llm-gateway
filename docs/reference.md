@@ -6,8 +6,10 @@ codes, metrics and the load-test script.
 ## Command line
 
 ```
-llm-gateway [--host HOST] [--port PORT] [--version] [-h]
-python -m llm_gateway ...          # the same command
+llm-gateway [--host HOST] [--port PORT] [--version] [-h]              # start the server
+llm-gateway [--host HOST] [--port PORT] check [--json]                # check the settings
+llm-gateway usage [--json] [--db PATH] [--client NAME] [--since WHEN] # read usage totals
+python -m llm_gateway ...                                             # the same command
 ```
 
 | Option | Default | Meaning |
@@ -17,6 +19,15 @@ python -m llm_gateway ...          # the same command
 | `--version` | | Print `llm-gateway <version>` and exit. |
 | `-h`, `--help` | | Print the options and exit. |
 
+| Command | Options | What it does |
+|---|---|---|
+| *(none)* | | Start the server. |
+| `check` | `--json` | Validate the configuration as start-up does, print what would be served, and exit without starting. Creates the usage database file if it is missing, as start-up does. |
+| `usage` | `--json`, `--db PATH`, `--client NAME`, `--since WHEN` | Print usage totals for every client, read straight from the database file (read-only; no key needed; never creates a file). `--db` defaults to `GATEWAY_DB_PATH`, then `gateway_usage.db`. `--client` keeps one client. `--since` is an ISO 8601 date or time, UTC unless it has an offset. |
+
+With `--json` a command prints one JSON object on one line and nothing else on stdout. The
+shapes are in the [integration page](integration.md#commands-with-json-output).
+
 Everything else is set with environment variables. The gateway does not read `.env` files
 itself; `.env.example` lists the common variables for tools that do.
 
@@ -24,8 +35,9 @@ itself; `.env.example` lists the common variables for tools that do.
 
 | Code | When |
 |---|---|
-| `0` | `--version`, `--help`, or the server stopped normally (Ctrl+C). |
-| `2` | An unknown option, a port that is not a number from 0 to 65535, or a configuration error: a setting with an unusable value, a usage database that cannot be opened, or the `anthropic` provider without its package or key. One line on stderr says which. |
+| `0` | `--version`, `--help`, `check` or `usage` succeeded, or the server stopped normally (Ctrl+C). |
+| `1` | `usage` could not read the database: no such file, not a usage database, or unreadable. |
+| `2` | An unknown option or command, a `--since` that is not a date, a port that is not a number from 0 to 65535, or a configuration error: a setting with an unusable value, a usage database that cannot be opened, or the `anthropic` provider without its package or key. One line on stderr says which. |
 | other | The server could not start for another reason, such as the port being in use. The message and the code come from uvicorn (`3` with the version tested: `[Errno 98] ... address already in use`). |
 
 ## Settings
@@ -192,8 +204,9 @@ What that means:
 | Endpoint | Key | Purpose |
 |---|---|---|
 | `POST /v1/chat` | client key | Answer a chat request through the provider. |
+| `POST /v1/messages` | client key | The same, in the Anthropic Messages API format, with streaming. |
 | `GET /v1/usage` | client key | Usage totals for the calling key. `?since=` limits the window. |
-| `GET /healthz` | none | Liveness: `{"status","provider","version"}`. |
+| `GET /healthz` | none | Liveness: `{"status","provider","version","schema_version"}`. |
 | `GET /metrics` | `GATEWAY_METRICS_TOKEN` | Prometheus text format. |
 | `GET /docs`, `/redoc`, `/openapi.json` | none | Only with `GATEWAY_DOCS=1`. |
 
@@ -226,7 +239,7 @@ Unknown fields are rejected with `422`. There are no sampling parameters such as
 `temperature`. The body is parsed as JSON whatever `Content-Type` says.
 
 The answer has `id` (the request ID), `provider`, `model`, `content`, `finish_reason`,
-`usage` (`input_tokens`, `output_tokens`) and `cached`. Response headers:
+`usage` (`input_tokens`, `output_tokens`), `cached` and `schema_version`. Response headers:
 `X-RateLimit-Remaining` and `X-Cache` (`HIT` or `MISS`). Only complete answers
 (`end_turn`, `stop_sequence`) are cached.
 
@@ -243,27 +256,70 @@ A request goes through these steps, and stops at the first that refuses it:
 8. The provider is called, a usage row is written, and a complete answer is cached. If
    the row cannot be written the request fails with `500` and nothing is cached.
 
+### `POST /v1/messages`
+
+The Anthropic Messages API: the request body, the answer, the stream events and the error
+body follow that API's wire format. [Use it as your Claude base URL](claude-base-url.md)
+explains how to point an SDK at it and what is passed on;
+the [integration page](integration.md#post-v1messages) shows real output.
+
+| Field | Required | Rules |
+|---|---|---|
+| `model` | yes | A model the gateway offers; see [Choosing a model](#choosing-a-model). Unlike `/v1/chat` there is no default. |
+| `max_tokens` | yes | 1 to 128,000. |
+| `messages` | yes | At least one. `role` is `user`, `assistant` or `system`; `content` is a string or a list of content blocks. |
+| `system` | no | A string or a list of text blocks. |
+| `stream` | no | `true` answers with server-sent events. |
+| anything else | no | Not checked by the gateway. Passed to the Anthropic provider as written; ignored by the mock. |
+
+The steps are those of `POST /v1/chat` with these differences:
+
+- an unusable body is `400`, not `422`, and every error has the Messages shape
+  `{"type":"error","error":{"type","message"},"request_id"}`;
+- there is no `cache` field: send the header `X-Gateway-Cache: bypass` to skip the cache
+  for one request (any other value is a `400`);
+- the cache key covers the whole body except `stream`, so a streamed and a whole request
+  for the same thing share an entry;
+- `GATEWAY_EFFORT` is not applied and `GATEWAY_MAX_TOKENS` is not used;
+- `cache_creation_input_tokens` and `cache_read_input_tokens` reported by the upstream are
+  billed as input tokens;
+- responses carry `request-id` as well as `X-Request-ID`, and the message `id` is `msg_`
+  plus that ID;
+- a spent budget's `429` carries `x-should-retry: false` (on `/v1/chat` too).
+
+With `"stream": true`: the reply is billed from its final usage event when `message_stop`
+arrives; a client that hangs up cancels the upstream call and is billed what the upstream
+had reported; a failure after the first event ends the stream with an `error` event under
+status `200`; only complete, fully understood streams are cached; a cache hit is replayed
+as a whole event stream. The [base URL page](claude-base-url.md#streaming) has the detail.
+
 ### `GET /v1/usage`
 
-Returns `client`, `requests`, `cache_hits`, `input_tokens`, `output_tokens` and `by_model`.
+Returns `client`, `requests`, `cache_hits`, `input_tokens`, `output_tokens`, `by_model`
+and `schema_version`.
 `budget` appears for keys with a monthly budget and is always for the current month.
 `estimated_cost` and `unpriced_models` appear when prices are set.
 
 `since` takes an ISO 8601 date or time (`2026-12-01`, `2026-12-01T09:30:00Z`,
 `2026-12-01T09:30:00+02:00`); without an offset it is read as UTC, and the start is
-inclusive. Anything else is a `422`.
+inclusive. Anything else is a `422`. A `+` typed straight into a URL arrives as a space;
+the gateway reads a space before a trailing offset as that `+`, so the third form works
+as written (`%2B` works too).
 
 ### Status codes
 
+On `/v1/messages` the body is the Messages error shape and `error.type` follows the
+[table in the integration page](integration.md#errors); elsewhere it is `{"detail": ...}`.
+
 | Status | Meaning |
 |---|---|
-| `200` | Answered. |
-| `400` | The upstream provider rejected the request as invalid. |
+| `200` | Answered. A stream that fails part-way keeps this status and ends with an `error` event. |
+| `400` | The upstream provider rejected the request as invalid; on `/v1/messages`, also an invalid body or `X-Gateway-Cache` value. |
 | `401` | Missing or wrong key (or metrics token). |
 | `403` | Model not offered, or not on the key's allow-list. |
 | `404` | Unknown path; also `/docs` while `GATEWAY_DOCS` is off. |
 | `413` | Body over `GATEWAY_MAX_BODY_BYTES`, or the upstream called it too large. |
-| `422` | Invalid body or `since`. Each error has `type`, `loc` and `msg`, never the input. |
+| `422` | Invalid `/v1/chat` body or `since`. Each error has `type`, `loc` and `msg`, never the input. |
 | `429` | One of four things, told apart by `detail`: `Rate limit exceeded`, `Monthly token budget exceeded`, `Too many failed authentication attempts`, or `Upstream provider rate limit reached.` |
 | `500` | A fault in the gateway, such as a usage row that could not be written. The body carries the request ID. |
 | `502` | The upstream rejected the gateway's own key or model name, or failed. |
@@ -283,7 +339,10 @@ inclusive. Anything else is a `422`.
 | `401`, `403`, `404` (the gateway's own key or model name) | `502` |
 | Anything else | `502` |
 
-The message never includes the upstream's response body.
+The message never includes the upstream's response body. An `error` event inside an
+upstream stream is mapped by its type the same way (`overloaded_error` as `503`,
+`rate_limit_error` as `429`, `timeout_error` as `504`, anything else as `502`) and reaches
+a streaming caller as an `error` event with the matching type.
 
 ## Metrics
 
@@ -295,6 +354,7 @@ The message never includes the upstream's response body.
 | `gateway_rate_limited_total` | none; budget refusals are not included |
 | `gateway_auth_failures_total` | `result` (`invalid_key`, or `locked_out` for a source over the failed-login limit) |
 | `gateway_tokens_total` | `provider`, `model`, `type` (`input` or `output`) |
+| `gateway_streams_total` | `outcome`: `completed`, `replayed` (sent in one burst: a cache hit, or a provider that cannot stream), `client_disconnected`, `upstream_error`, or `error` (a fault in the gateway) |
 
 `route` is the route template, or `unmatched` for unknown URLs, so callers cannot create
 new series. No label contains a client name or key. In Prometheus, set the token as
@@ -304,7 +364,8 @@ new series. No label contains a client name or key. In Prometheus, set the token
 
 One JSON object per line on stdout, each with `ts`, `level`, `logger`, `event` and
 `request_id`. Events: `startup`, `request.completed` (method, path, status, duration,
-client), `chat.completed` (model, cached, finish reason, billed tokens),
+client), `chat.completed` (model, cached, finish reason, billed tokens; for a stream also
+`stream` and `outcome`),
 `chat.provider_error`, `chat.budget_exceeded`, `chat.model_not_offered`,
 `chat.model_not_allowed`, `auth.locked_out` (with the `source` address),
 `usage.pruned`, `startup.no_api_keys_configured` and `request.unhandled_error`. Prompts,
@@ -315,6 +376,7 @@ answers and keys are never logged.
 ```
 python scripts/loadtest.py [--requests N] [--clients N] [--concurrency N] [--burst N]
                            [--upstream-delay-ms MS] [--seed N] [--memory-db] [--json]
+                           [--stream-requests N] [--stream-delay-ms MS] [--only PHASE]
 ```
 
 | Option | Default | Meaning |
@@ -327,9 +389,12 @@ python scripts/loadtest.py [--requests N] [--clients N] [--concurrency N] [--bur
 | `--seed` | `1` | Seed for the mix of new and repeated prompts. |
 | `--memory-db` | off | Use an in-memory usage database instead of a temporary file. |
 | `--json` | off | Print one JSON object instead of the table. |
+| `--stream-requests` | `2000` | Replies in the streaming phase. |
+| `--stream-delay-ms` | `2.0` | Pause before each streamed word, standing in for a model writing. |
+| `--only` | all | Run only this phase (`throughput`, `rate_limit`, `budget`, `failed_logins`, `streaming`); may be repeated. |
 
 It needs the `dev` extra. It opens no socket: requests go straight into the application,
-so the figures leave out uvicorn and the network. Four phases, each on a fresh application:
+so the figures leave out uvicorn and the network. Five phases, each on a fresh application:
 
 1. **throughput**: about half of the requests repeat an earlier one. Checks that the
    provider is called exactly once per distinct request, that cache hits equal the rest,
@@ -341,5 +406,9 @@ so the figures leave out uvicorn and the network. Four phases, each on a fresh a
    afterwards.
 4. **failed logins**: one address sends the burst of bad keys with a limit of 10. Checks
    that no more than the limit are looked at.
+5. **streaming**: one key streams replies from `POST /v1/messages` while the mock provider
+   pauses before each of the 13 words. Reports the time to the first event and to the
+   last, beside the same replies fetched whole from a provider that takes 13 pauses to
+   answer. Checks that every stream is complete and that usage rows and tokens add up.
 
 Exit code `0` when every check passes, `1` when one fails, `2` for bad arguments.

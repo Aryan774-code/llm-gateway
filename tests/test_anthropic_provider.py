@@ -177,6 +177,7 @@ def _fake_sdk() -> ModuleType:
     sdk.APITimeoutError = APITimeoutError  # type: ignore[attr-defined]
     sdk.APIStatusError = APIStatusError  # type: ignore[attr-defined]
     sdk.Anthropic = Anthropic  # type: ignore[attr-defined]
+    sdk.AsyncAnthropic = type("AsyncAnthropic", (Anthropic,), {})  # type: ignore[attr-defined]
     for name in (
         "RateLimitError",
         "AuthenticationError",
@@ -213,6 +214,9 @@ def test_timeout_and_retries_reach_the_sdk_client(
         "timeout": 7.5,
         "max_retries": 0,
     }
+    # The streaming client is built with the same key and limits.
+    assert type(provider._async_client).__name__ == "AsyncAnthropic"  # type: ignore[attr-defined]
+    assert provider._async_client.kwargs == provider._client.kwargs  # type: ignore[attr-defined]
     defaults = build_provider(Settings(provider="anthropic"))
     assert defaults._client.kwargs["timeout"] == 120.0  # type: ignore[attr-defined]
     assert defaults._client.kwargs["max_retries"] == 2  # type: ignore[attr-defined]
