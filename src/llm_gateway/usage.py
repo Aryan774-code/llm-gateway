@@ -82,6 +82,16 @@ class UsageStore:
             # One connection shared across FastAPI's worker threads, guarded by a lock.
             conn = sqlite3.connect(self._path, check_same_thread=False)
             try:
+                # Write-ahead logging: a commit appends to the log and does not
+                # wait for a disk sync, where the default journal syncs on every
+                # row. Rows survive a crash of the gateway; a power cut or OS
+                # crash can lose the last few, without corrupting the file.
+                # ``synchronous=NORMAL`` is only that safe together with WAL, so
+                # it is set only when WAL was really turned on (it is not for
+                # ``:memory:`` or on file systems that cannot do it).
+                (mode,) = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                if str(mode).lower() == "wal":
+                    conn.execute("PRAGMA synchronous=NORMAL")
                 with conn:
                     conn.executescript(_SCHEMA)
             except BaseException:
