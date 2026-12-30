@@ -47,10 +47,10 @@ def test_version_matches_the_package(notes: ModuleType) -> None:
 def test_notes_are_the_current_changelog_section() -> None:
     result = run()
     assert result.returncode == 0
-    assert "POST /v1/messages" in result.stdout
+    assert "`SIGTERM` now exits with code 0" in result.stdout
     assert not result.stdout.startswith("## ")
     # Nothing from the previous release leaks in.
-    assert "## 0.3.0" not in result.stdout and "GATEWAY_TRUSTED_PROXIES" not in result.stdout
+    assert "## 0.4.0" not in result.stdout and "POST /v1/messages" not in result.stdout
 
 
 def test_section_extraction(notes: ModuleType) -> None:

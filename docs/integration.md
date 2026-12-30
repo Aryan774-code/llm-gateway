@@ -10,7 +10,7 @@ changes meaning; new fields can appear without it changing, so ignore fields you
 know. `POST /v1/messages` follows the Anthropic Messages wire format instead and carries
 no `schema_version`.
 
-Each example below was captured from a real run of 0.4.0 with the mock provider, and
+Each example below was captured from a real run of 0.4.1 with the mock provider, and
 `tests/test_integration_doc.py` checks the real output against it on every test run.
 
 ## Starting and stopping
@@ -24,27 +24,78 @@ llm-gateway --host 127.0.0.1 --port 8765
 - Pass the command as an argument list (`["llm-gateway", "--port", "8765"]`), not through a
   shell. On Windows the installed command is `llm-gateway.exe`; `python -m llm_gateway`
   works everywhere.
-- **Ready** when `GET /healthz` answers `200`. Poll it; there is no ready file. Choose the
-  port yourself: with `--port 0` the operating system picks one, and it is only reported
-  in uvicorn's log line on stderr.
+- **Ready** when `GET /healthz` answers `200`. Poll it, or start the server with `--json`
+  and wait for the [ready line](#the-ready-line); there is no ready file.
 - **Output while serving.** stdout carries the gateway's log, one JSON object per line.
   stderr carries uvicorn's own start-up and shutdown lines. Neither is part of this
-  contract, apart from the fact that keys, prompts and answers are never written to them.
-- **Stop** it with Ctrl+C or `SIGINT`/`SIGTERM` (on Windows, `CTRL_BREAK_EVENT` to a
-  process started in its own process group, or terminate the process). A stopped gateway
-  leaves a complete usage database behind.
+  contract, apart from the ready line and the fact that keys, prompts and answers are
+  never written to them.
+- **Stop** it as [Stopping](#stopping) describes. A stopped gateway leaves a complete
+  usage database behind.
 - With the mock provider the model is `mock-1`. To let callers ask for other names, list
   them: `GATEWAY_MODELS="claude-opus-5-6,claude-haiku-5-5"`. The mock answers under
   whatever listed name was asked for.
+
+### The ready line
+
+With `--json` (before any command: `llm-gateway --port 0 --json`), the server prints one
+line on stdout once it is listening, and flushes it:
+
+<!-- ready-line -->
+```json
+{"schema_version": 1, "ready": true, "url": "http://127.0.0.1:43641", "host": "127.0.0.1", "port": 43641, "pid": 51234}
+```
+
+| Field | Meaning |
+|---|---|
+| `ready` | Always `true`. No other line on stdout has this field. |
+| `url` | Where the server answers, without a trailing slash. An IPv6 address is in brackets. |
+| `host`, `port` | The address and port actually bound. With `--port 0` this is the port the operating system picked. |
+| `pid` | The server's process ID. |
+
+- A request sent after this line is answered; there is no need to poll `/healthz` as well.
+- It is printed once. It is not always the first line on stdout: log lines can come before
+  it and do come after it. Read stdout line by line and take the line whose `ready` is
+  `true`; keep reading or discard stdout afterwards so the pipe does not fill up.
+- If the server cannot start, no ready line is printed and the process exits with a code
+  other than `0`.
+- `host` is the bound address, so `--host localhost` reports `127.0.0.1` or `::1`. A host
+  name that resolves to more than one address is bound once per address, and with
+  `--port 0` each gets its own port; the line reports the first. Give an IP address when
+  you use `--port 0`.
+- Without `--json` nothing is added to stdout, and a port chosen with `--port 0` is then
+  only in uvicorn's log line on stderr.
+
+### Stopping
+
+| How | What happens | Exit code |
+|---|---|---|
+| `SIGTERM` (`kill PID`, `docker stop`, `Popen.terminate()` on Linux and macOS) | Clean shutdown: requests in flight are finished, the database is closed. | `0` |
+| Ctrl+C or `SIGINT` | The same. | `0` |
+| Windows: Ctrl+Break, or `CTRL_BREAK_EVENT` sent to a server started in its own process group (`CREATE_NEW_PROCESS_GROUP`) | The same. | `0` |
+| Windows: `Popen.terminate()`, `TerminateProcess`, `taskkill /F` | The process is ended at once, with no shutdown. | Set by whoever ended it: `1` from `Popen.terminate()` and `taskkill /F`. |
+| `SIGKILL` (`kill -9`, `Popen.kill()`) | The process is ended at once, with no shutdown. | Ended by the signal: `-9` from Python's `subprocess`, `137` in a shell. |
+
+Up to 0.4.0 a server stopped with `SIGTERM` shut down cleanly and then ended by the
+signal (`-15` from `subprocess`, `143` in a shell) instead of `0`.
+
+A request is committed to the usage database when it is recorded, so a process that is
+ended at once loses at most the requests that were in flight.
+
+Windows has no `SIGTERM` that one process can send to another: Python's
+`Popen.terminate()` and `os.kill(pid, signal.SIGTERM)` both end the process at once there.
+To stop the server cleanly from another program on Windows, start it with
+`creationflags=subprocess.CREATE_NEW_PROCESS_GROUP` and send
+`signal.CTRL_BREAK_EVENT`.
 
 ## Exit codes
 
 | Code | Meaning | When |
 |---|---|---|
-| `0` | Success | `check` found a usable configuration, `usage` printed its totals, `--version`, `--help`, or the server stopped normally. |
+| `0` | Success | `check` found a usable configuration, `usage` printed its totals, `--version`, `--help`, or the server shut down cleanly after `SIGTERM`, `SIGINT`, Ctrl+C or Ctrl+Break (see [Stopping](#stopping)). |
 | `1` | Input error | `usage` could not read the database: no such file, not a usage database, unreadable. One line on stderr says which. |
 | `2` | Bad usage | An unknown option or command, a value that cannot be parsed, or a configuration error (`GATEWAY_*` setting with an unusable value, a database that cannot be opened, the `anthropic` provider without its package or key). One line on stderr. |
-| other | | The server could not start for another reason, such as the port being in use. The code comes from uvicorn. |
+| other | | The server could not start for another reason, such as the port being in use; the code comes from uvicorn. Or the server was ended without a shutdown; see [Stopping](#stopping). |
 
 There is no "partial result" code: no command processes a batch, so each either succeeds
 or fails as a whole.
@@ -62,7 +113,7 @@ start-up, it creates the usage database file if it does not exist. Put `--host` 
 
 <!-- example: check -->
 ```json
-{"schema_version": 1, "ok": true, "version": "0.4.0", "provider": "mock", "model": "mock-1", "models": ["claude-opus-5-6", "mock-1"], "host": "127.0.0.1", "port": 8765, "clients": ["demo"], "database": "cap.db", "endpoints": ["/healthz", "/metrics", "/v1/chat", "/v1/messages", "/v1/usage"]}
+{"schema_version": 1, "ok": true, "version": "0.4.1", "provider": "mock", "model": "mock-1", "models": ["claude-opus-5-6", "mock-1"], "host": "127.0.0.1", "port": 8765, "clients": ["demo"], "database": "cap.db", "endpoints": ["/healthz", "/metrics", "/v1/chat", "/v1/messages", "/v1/usage"]}
 ```
 
 | Field | Meaning |
@@ -121,7 +172,7 @@ No key. Use it to wait for the server.
 
 <!-- example: healthz -->
 ```json
-{"status":"ok","provider":"mock","version":"0.4.0","schema_version":1}
+{"status":"ok","provider":"mock","version":"0.4.1","schema_version":1}
 ```
 
 ### `POST /v1/chat`

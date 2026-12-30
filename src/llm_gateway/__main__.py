@@ -2,7 +2,7 @@
 
 Without a command the gateway is started. ``check`` validates the
 configuration and ``usage`` reports what is in the usage database; both can
-print JSON for other programs.
+print JSON for other programs, and so can the server once it is listening.
 """
 
 from __future__ import annotations
@@ -10,10 +10,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sqlite3
 import sys
+import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from types import FrameType
 from typing import Any
 
 import uvicorn
@@ -75,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("GATEWAY_PORT", "").strip() or "8000",
         help="Port to bind (default: GATEWAY_PORT or 8000).",
     )
+    parser.add_argument(
+        "--json",
+        dest="ready_json",
+        action="store_true",
+        help="Print one JSON line on stdout once the server is listening.",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="{check,usage}")
     check = commands.add_parser(
@@ -127,12 +136,14 @@ def _print_json(payload: dict[str, Any]) -> None:
 
 
 def _check(args: argparse.Namespace) -> int:
+    # --json is accepted on either side of the command name.
+    as_json = args.json or args.ready_json
     try:
         settings = _validated_settings()
         provider = build_provider(settings)
     except ConfigError as exc:
         print(f"llm-gateway: configuration error: {exc}", file=sys.stderr)
-        if args.json:
+        if as_json:
             _print_json({"ok": False, "error": str(exc)})
         return EXIT_USAGE
     report: dict[str, Any] = {
@@ -147,7 +158,7 @@ def _check(args: argparse.Namespace) -> int:
         "database": settings.db_path,
         "endpoints": list(ENDPOINTS),
     }
-    if args.json:
+    if as_json:
         _print_json(report)
     else:
         print(f"llm-gateway {__version__}: the configuration is usable")
@@ -179,7 +190,7 @@ def _usage(args: argparse.Namespace) -> int:
     grand: dict[str, int] = {
         field: sum(int(entry[field]) for entry in clients) for field in fields
     }
-    if args.json:
+    if args.json or args.ready_json:
         _print_json(
             {
                 "database": path,
@@ -198,8 +209,80 @@ def _usage(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def server_config(host: str, port: int) -> uvicorn.Config:
+    """How uvicorn is set up to serve the gateway."""
+    return uvicorn.Config(
+        "llm_gateway.app:create_app",
+        factory=True,
+        host=host,
+        port=port,
+        # The gateway writes its own JSON access log, so uvicorn's is turned off.
+        access_log=False,
+        # uvicorn would otherwise rewrite the caller's address from X-Forwarded-For
+        # by its own rules. GATEWAY_TRUSTED_PROXIES is the one place that decides.
+        proxy_headers=False,
+    )
+
+
+class _Server(uvicorn.Server):
+    """uvicorn's server, which can also say on stdout where it is listening."""
+
+    def __init__(self, config: uvicorn.Config, *, ready_json: bool = False) -> None:
+        super().__init__(config)
+        self._ready_json = ready_json
+
+    async def startup(self, sockets: list[Any] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self._ready_json and self.started:
+            # The address actually bound: with --port 0 the system chose the port.
+            host, port = self.servers[0].sockets[0].getsockname()[:2]
+            in_url = f"[{host}]" if ":" in host else host
+            _print_json(
+                {
+                    "ready": True,
+                    "url": f"http://{in_url}:{port}",
+                    "host": host,
+                    "port": port,
+                    "pid": os.getpid(),
+                }
+            )
+            sys.stdout.flush()
+
+
+def _run_server(host: str, port: int, *, ready_json: bool = False) -> None:
+    """Serve until asked to stop; return normally when the shutdown was a clean one."""
+    server = _Server(server_config(host, port), ready_json=ready_json)
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        server.should_exit = True
+
+    # While it serves, uvicorn handles these signals itself: it shuts down cleanly,
+    # puts the previous handler back and raises the signal again. With the default
+    # handler that second delivery ends the process "killed by SIGTERM" although
+    # nothing went wrong. With this one in place it is a no-op and the exit code is 0.
+    # Outside that window (before uvicorn has taken over) it asks for the same stop.
+    # Ctrl+Break on Windows arrives as SIGBREAK and is treated the same way.
+    names = ("SIGTERM", "SIGBREAK") if sys.platform == "win32" else ("SIGTERM",)
+    previous: dict[int, Any] = {}
+    # Signal handlers can only be set from the main thread; uvicorn has the same rule.
+    if threading.current_thread() is threading.main_thread():
+        previous = {number: signal.signal(number, stop) for number in _signals(names)}
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        # Ctrl+C (SIGINT) is raised again by uvicorn in the same way, after the shutdown.
+        pass
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _signals(names: Sequence[str]) -> list[int]:
+    return [int(getattr(signal, name)) for name in names]
+
+
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run a command, or start uvicorn with the application factory."""
+    """Run a command, or start the server with the application factory."""
     args = build_parser().parse_args(argv)
     if args.command == "check":
         raise SystemExit(_check(args))
@@ -211,17 +294,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     except ConfigError as exc:
         print(f"llm-gateway: configuration error: {exc}", file=sys.stderr)
         raise SystemExit(EXIT_USAGE) from None
-    # The gateway writes its own JSON access log, so uvicorn's is turned off.
-    uvicorn.run(
-        "llm_gateway.app:create_app",
-        factory=True,
-        host=args.host,
-        port=args.port,
-        access_log=False,
-        # uvicorn would otherwise rewrite the caller's address from X-Forwarded-For
-        # by its own rules. GATEWAY_TRUSTED_PROXIES is the one place that decides.
-        proxy_headers=False,
-    )
+    _run_server(args.host, args.port, ready_json=args.ready_json)
 
 
 if __name__ == "__main__":

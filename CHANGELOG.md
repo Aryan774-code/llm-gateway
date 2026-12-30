@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.1 - 2026-12-31
+
+### Fixed
+
+- **A server stopped with `SIGTERM` now exits with code 0.** 0.4.0 shut down cleanly and
+  then ended by the signal (`-15` from Python's `subprocess`, `143` in a shell), although
+  the integration page listed `0` for a server that was asked to stop. A supervisor that
+  judges a helper by its exit code saw a failure. The same applies to Ctrl+Break on
+  Windows. Ctrl+C and `SIGINT` gave 0 before and still do.
+- The integration page now says what each way of stopping does and which exit code it
+  gives, including the ones that are not clean (`SIGKILL`; terminating the process on
+  Windows, where there is no `SIGTERM` to send).
+
+### Added
+
+- **`llm-gateway --json` prints one ready line on stdout once the server is listening:**
+  `{"schema_version": 1, "ready": true, "url": ..., "host": ..., "port": ..., "pid": ...}`.
+  With `--port 0` this is how a caller learns the port the operating system picked, which
+  until now was only in uvicorn's log on stderr. Without `--json` the output is unchanged.
+  `--json` before `check` or `usage` means the same as after it.
+
 ## 0.4.0 - 2026-12-29
 
 ### Behaviour changes to check before upgrading

@@ -37,7 +37,7 @@ def test_bad_configuration_is_one_line_and_exit_code_2(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     started: list[object] = []
-    monkeypatch.setattr("llm_gateway.__main__.uvicorn.run", lambda *a, **k: started.append(a))
+    monkeypatch.setattr("llm_gateway.__main__._run_server", lambda *a, **k: started.append(a))
     monkeypatch.setenv("GATEWAY_LOG_LEVEL", "LOUD")
     with pytest.raises(SystemExit) as excinfo:
         main([])
@@ -49,13 +49,12 @@ def test_bad_configuration_is_one_line_and_exit_code_2(
 
 
 def test_good_configuration_starts_the_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, object]] = []
-    monkeypatch.setattr("llm_gateway.__main__.uvicorn.run", lambda *a, **k: calls.append(k))
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setattr("llm_gateway.__main__._run_server", lambda *a, **k: calls.append((a, k)))
     for name in ("GATEWAY_LOG_LEVEL", "GATEWAY_PROVIDER", "GATEWAY_HOST", "GATEWAY_PORT"):
         monkeypatch.delenv(name, raising=False)
     main(["--port", "9001"])
-    assert calls[0]["port"] == 9001
-    assert calls[0]["host"] == "127.0.0.1"
+    assert calls == [(("127.0.0.1", 9001), {"ready_json": False})]
 
 
 # --- commands -------------------------------------------------------------------
@@ -77,7 +76,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # type: ignor
     monkeypatch.setenv("GATEWAY_DB_PATH", str(tmp_path / "usage.db"))
     monkeypatch.setenv("GATEWAY_API_KEYS", "bob:bob-secret-xyz,alice:alice-secret-xyz")
     # Starting the server would be a bug in every test below.
-    monkeypatch.setattr("llm_gateway.__main__.uvicorn.run", lambda *a, **k: 1 / 0)
+    monkeypatch.setattr("llm_gateway.__main__._run_server", lambda *a, **k: 1 / 0)
 
 
 def test_check_reports_the_configuration_without_starting(

@@ -6,7 +6,7 @@ codes, metrics and the load-test script.
 ## Command line
 
 ```
-llm-gateway [--host HOST] [--port PORT] [--version] [-h]              # start the server
+llm-gateway [--host HOST] [--port PORT] [--json] [--version] [-h]     # start the server
 llm-gateway [--host HOST] [--port PORT] check [--json]                # check the settings
 llm-gateway usage [--json] [--db PATH] [--client NAME] [--since WHEN] # read usage totals
 python -m llm_gateway ...                                             # the same command
@@ -15,7 +15,8 @@ python -m llm_gateway ...                                             # the same
 | Option | Default | Meaning |
 |---|---|---|
 | `--host HOST` | `GATEWAY_HOST`, else `127.0.0.1` | Interface to bind. Use `0.0.0.0` to accept connections from other machines. |
-| `--port PORT` | `GATEWAY_PORT`, else `8000` | Port to bind, 0 to 65535. |
+| `--port PORT` | `GATEWAY_PORT`, else `8000` | Port to bind, 0 to 65535. With `0` the operating system picks a free one. |
+| `--json` | off | When starting the server: print one JSON line on stdout once it is listening, with the address, port and process ID. See [the ready line](integration.md#the-ready-line). Before `check` or `usage` it means the same as their own `--json`. |
 | `--version` | | Print `llm-gateway <version>` and exit. |
 | `-h`, `--help` | | Print the options and exit. |
 
@@ -35,10 +36,10 @@ itself; `.env.example` lists the common variables for tools that do.
 
 | Code | When |
 |---|---|
-| `0` | `--version`, `--help`, `check` or `usage` succeeded, or the server stopped normally (Ctrl+C). |
+| `0` | `--version`, `--help`, `check` or `usage` succeeded, or the server shut down cleanly after Ctrl+C, `SIGINT`, `SIGTERM` or (Windows) Ctrl+Break. [Stopping](integration.md#stopping) lists the cases. |
 | `1` | `usage` could not read the database: no such file, not a usage database, or unreadable. |
 | `2` | An unknown option or command, a `--since` that is not a date, a port that is not a number from 0 to 65535, or a configuration error: a setting with an unusable value, a usage database that cannot be opened, or the `anthropic` provider without its package or key. One line on stderr says which. |
-| other | The server could not start for another reason, such as the port being in use. The message and the code come from uvicorn (`3` with the version tested: `[Errno 98] ... address already in use`). |
+| other | The server could not start for another reason, such as the port being in use. The message and the code come from uvicorn (`3` with the version tested: `[Errno 98] ... address already in use`). A server ended without a shutdown (`SIGKILL`, or terminated on Windows) has the code that ending gave it. |
 
 ## Settings
 

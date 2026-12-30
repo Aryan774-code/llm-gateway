@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from llm_gateway.__main__ import main
+from llm_gateway.__main__ import main, server_config
 from llm_gateway.auth import KeyAuthenticator
 from llm_gateway.config import ConfigError, Settings
 
@@ -101,7 +101,7 @@ def test_concurrent_bad_keys_cannot_exceed_the_failed_login_limit(
 @pytest.fixture
 def no_server(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
     calls: list[dict[str, object]] = []
-    monkeypatch.setattr("llm_gateway.__main__.uvicorn.run", lambda *a, **k: calls.append(k))
+    monkeypatch.setattr("llm_gateway.__main__._run_server", lambda *a, **k: calls.append(k))
     for name in (
         "GATEWAY_LOG_LEVEL",
         "GATEWAY_PROVIDER",
@@ -178,7 +178,8 @@ def test_the_server_does_not_let_uvicorn_rewrite_the_client_address(
     # uvicorn would otherwise believe X-Forwarded-For from 127.0.0.1 on its own,
     # bypassing GATEWAY_TRUSTED_PROXIES.
     main([])
-    assert no_server[0]["proxy_headers"] is False
+    assert no_server == [{"ready_json": False}]
+    assert server_config("127.0.0.1", 0).proxy_headers is False
 
 
 def test_chat_still_works_after_the_review_fixes(client: TestClient) -> None:

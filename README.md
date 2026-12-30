@@ -88,7 +88,7 @@ Download the wheel (`llm_gateway-<version>-py3-none-any.whl`) from the
 file itself:
 
 ```bash
-pip install ./llm_gateway-0.4.0-py3-none-any.whl   # inside a virtual environment
+pip install ./llm_gateway-0.4.1-py3-none-any.whl   # inside a virtual environment
 ```
 
 A release contains the gateway only; tests, `scripts/loadtest.py` and docs are in the repository.
@@ -107,7 +107,7 @@ captured from a real run; the `date`, `server` and `content-length` headers are 
 
 ```
 $ curl -s http://127.0.0.1:8765/healthz
-{"status":"ok","provider":"mock","version":"0.4.0","schema_version":1}
+{"status":"ok","provider":"mock","version":"0.4.1","schema_version":1}
 ```
 
 A chat request:
