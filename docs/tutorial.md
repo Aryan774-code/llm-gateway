@@ -35,7 +35,7 @@ folder. In a second terminal:
 
 ```
 $ llm-gateway --version
-llm-gateway 0.4.1
+llm-gateway 0.4.2
 ```
 
 ```
@@ -44,7 +44,7 @@ HTTP/1.1 200 OK
 content-type: application/json
 x-request-id: a16ac631a734490c99bfadf48055b7cd
 
-{"status":"ok","provider":"mock","version":"0.4.1","schema_version":1}
+{"status":"ok","provider":"mock","version":"0.4.2","schema_version":1}
 ```
 
 ## 2. Send a chat request

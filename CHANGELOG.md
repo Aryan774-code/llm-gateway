@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.2 - 2026-12-31
+
+### Security
+
+- **A caller could get round a key's model allow-list and the `max_tokens` cap on
+  `POST /v1/messages`** (Anthropic provider only). Body fields other than `model`,
+  `max_tokens` and `stream` were handed to the SDK as keyword arguments, so a field
+  named `extra_body` replaced the model and the cap after the gateway had checked them,
+  and `extra_headers`, `extra_query` and `timeout` set headers, the query string and
+  the timeout of the upstream request. The caller's fields now travel in the JSON body
+  only. Anyone running 0.4.0 or 0.4.1 with `GATEWAY_PROVIDER=anthropic` and allow-lists or
+  budgets should upgrade; the usage table shows the model that answered, so past use
+  of a model outside a key's list is visible there.
+- `fallbacks` in a request body is refused with a `400`. It names other models to
+  answer the request, and only `GATEWAY_REFUSAL_FALLBACK` sets it.
+
+### Fixed
+
+- A body field the installed SDK has no argument for (`temperature`, `top_k`, or one
+  added to the API later) answered `502`. It is now passed to the upstream, which
+  decides, as the documentation said.
+
 ## 0.4.1 - 2026-12-31
 
 ### Fixed

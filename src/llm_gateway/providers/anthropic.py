@@ -24,6 +24,13 @@ DEFAULT_MAX_RETRIES = 2
 #: An upstream ``Retry-After`` larger than this is capped before it is passed on.
 MAX_RETRY_AFTER_SECONDS = 3600.0
 
+#: Body fields of a Messages request that only the gateway may set. A copy a
+#: caller sends is never passed on.
+_GATEWAY_FIELDS = frozenset({"model", "max_tokens", "stream"})
+#: Body fields a caller may not send at all, because they name other models to
+#: answer the request and so would get round the gateway's model allow-list.
+_REFUSED_FIELDS = frozenset({"fallbacks"})
+
 
 def _build_client(timeout: float, max_retries: int, *, asynchronous: bool = False) -> Any:
     """Create an SDK client from ``ANTHROPIC_API_KEY``, or fail with a clear error."""
@@ -210,18 +217,33 @@ class AnthropicProvider:
 
         A request that came in on ``POST /v1/messages`` is passed on as the
         caller wrote it; ``GATEWAY_EFFORT`` is not added to it.
+
+        The caller's fields travel in ``extra_body``, which the SDK merges into
+        the JSON body and nowhere else. None of them is ever handed to the SDK
+        as a keyword argument: a field named ``extra_body``, ``extra_headers``,
+        ``extra_query`` or ``timeout`` would otherwise be read as an option of
+        the SDK call, and could replace the model and the token cap the gateway
+        has just checked, or add headers to the upstream request.
         """
         if request.params is not None:
+            refused = sorted(_REFUSED_FIELDS.intersection(request.params))
+            if refused:
+                raise ProviderError(
+                    f"The gateway sets '{refused[0]}' itself; a request cannot.", status_code=400
+                )
             passed_on = {
                 key: value
                 for key, value in request.params.items()
-                if key not in ("model", "max_tokens", "stream")
+                if key not in _GATEWAY_FIELDS and key != "messages"
             }
-            return {
+            call: dict[str, Any] = {
                 "model": request.model or self.model,
                 "max_tokens": request.max_tokens,
-                **passed_on,
+                "messages": request.params.get("messages", []),
             }
+            if passed_on:
+                call["extra_body"] = passed_on
+            return call
         system = "\n\n".join(m.content for m in request.messages if m.role == "system")
         messages = [
             {"role": m.role, "content": m.content}

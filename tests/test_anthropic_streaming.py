@@ -212,6 +212,102 @@ def test_the_gateway_effort_setting_is_not_added_to_a_messages_request(
     assert upstream.requests[-1]["body"]["output_config"] == {"effort": "medium"}
 
 
+KEY = {"x-api-key": "alice-secret"}
+#: Body fields named after the options of the SDK call the gateway makes. Read
+#: as options they would replace the checked model and token cap, add headers
+#: and a query string to the upstream request, and make the call time out.
+SDK_OPTIONS: dict[str, Any] = {
+    "extra_body": {"model": "claude-fable-5-2", "max_tokens": 128_000, "stream": True},
+    "extra_headers": {"anthropic-beta": "anything-2099", "x-injected": "1"},
+    "extra_query": {"injected": "1"},
+    "timeout": 0.001,
+}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_body_field_named_like_an_sdk_option_stays_a_body_field(
+    make_app: Callable[..., FastAPI], provider: AnthropicProvider, upstream: Upstream, stream: bool
+) -> None:
+    """A caller cannot reach the options of the gateway's own SDK call.
+
+    These fields were once handed to the SDK as keyword arguments, so a
+    key limited to one model could be answered by any other.
+    """
+    app = make_app(provider=provider, key_models={"alice": frozenset({"claude-sonnet-5-6"})})
+    body = {
+        "model": "claude-sonnet-5-6",
+        "max_tokens": 16,
+        "messages": HELLO,
+        "stream": stream,
+        **SDK_OPTIONS,
+    }
+    with TestClient(app, base_url="http://gateway.test") as http:
+        named_directly = http.post(
+            "/v1/messages", json={**body, "model": "claude-fable-5-2"}, headers=KEY
+        )
+        response = http.post("/v1/messages", json=body, headers=KEY)
+        usage = http.get("/v1/usage", headers=KEY).json()
+    assert named_directly.status_code == 403
+    assert response.status_code == 200
+    (request,) = upstream.requests
+    sent = request["body"]
+    assert (sent["model"], sent["max_tokens"]) == ("claude-sonnet-5-6", 16)
+    assert bool(sent.get("stream")) is stream
+    # The upstream gets them as body fields it does not know, and refuses them itself.
+    assert {name: sent[name] for name in SDK_OPTIONS} == SDK_OPTIONS
+    assert request["query"] == {}
+    assert "x-injected" not in request["headers"]
+    assert "anything-2099" not in request["headers"].get("anthropic-beta", "")
+    assert [row["model"] for row in usage["by_model"]] == ["claude-sonnet-5-6"]
+
+
+def test_a_field_the_sdk_has_no_argument_for_is_passed_on(
+    gateway: TestClient, upstream: Upstream
+) -> None:
+    """Whether a field is valid is the upstream's decision, not the installed SDK's."""
+    fields = {"temperature": 0.2, "top_k": 5, "a_field_from_next_year": {"on": True}}
+    response = gateway.post(
+        "/v1/messages",
+        json={"model": "claude-sonnet-5-6", "max_tokens": 16, "messages": HELLO, **fields},
+        headers=KEY,
+    )
+    assert response.status_code == 200
+    sent = upstream.requests[-1]["body"]
+    assert {name: sent[name] for name in fields} == fields
+
+
+@pytest.mark.parametrize("refusal_fallback", [False, True])
+def test_a_caller_cannot_name_fallback_models(
+    make_app: Callable[..., FastAPI],
+    provider: AnthropicProvider,
+    upstream: Upstream,
+    refusal_fallback: bool,
+) -> None:
+    """``fallbacks`` names other models to answer, so only the gateway sets it."""
+    backend = AnthropicProvider(
+        model="claude-sonnet-5-6",
+        client=provider._client,
+        async_client=provider._async_client,
+        refusal_fallback=refusal_fallback,
+    )
+    body = {"model": "claude-sonnet-5-6", "max_tokens": 16, "messages": HELLO}
+    with TestClient(make_app(provider=backend), base_url="http://gateway.test") as http:
+        for stream in (False, True):
+            response = http.post(
+                "/v1/messages",
+                json={**body, "stream": stream, "fallbacks": [{"model": "claude-fable-5-2"}]},
+                headers=KEY,
+            )
+            assert response.status_code == 400
+            assert response.json()["error"] == {
+                "type": "invalid_request_error",
+                "message": "The gateway sets 'fallbacks' itself; a request cannot.",
+            }
+        assert upstream.requests == []
+        assert http.post("/v1/messages", json=body, headers=KEY).status_code == 200
+    assert upstream.requests[-1]["body"].get("fallbacks") == ("default" if refusal_fallback else None)
+
+
 def test_keys_stay_on_their_own_side(gateway: TestClient, upstream: Upstream) -> None:
     response = gateway.post(
         "/v1/messages",
