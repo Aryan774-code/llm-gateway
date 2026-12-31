@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 __all__ = ["MockProvider", "Settings", "__version__", "create_app", "read_usage"]
 
