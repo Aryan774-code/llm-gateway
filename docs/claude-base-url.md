@@ -99,7 +99,9 @@ The gateway reads `model`, `max_tokens`, `messages`, `system` and `stream` from 
 
 | | |
 |---|---|
-| **Passed to the Anthropic provider unchanged** | Every other body field: `tools`, `tool_choice`, `thinking`, `output_config`, `metadata`, `stop_sequences`, content blocks of any type (images, documents, `tool_result`, `cache_control` markers), mid-conversation `system` messages. The gateway does not check them; the upstream does, and its `400` comes back as a `400`. |
+| **Passed to the Anthropic provider unchanged** | Every other body field: `tools`, `tool_choice`, `thinking`, `output_config`, `metadata`, `stop_sequences`, content blocks of any type (images, documents, `tool_result`, `cache_control` markers), mid-conversation `system` messages. The gateway does not check them; the upstream does, and its `400` comes back as a `400`. They are sent as body fields and as nothing else: a field named `extra_body`, `extra_headers`, `extra_query` or `timeout` is not read as an option of the gateway's SDK call, so it cannot change the model, the token cap, the headers or the URL of the upstream request. |
+| **Refused** | `fallbacks`, with a `400`. It names other models to answer the request; only `GATEWAY_REFUSAL_FALLBACK` sets it. |
+| **Not checked** | A model named anywhere but in the body's top-level `model`, such as a tool definition that carries a `model` of its own. Allow-lists cover the top-level `model` only. |
 | **Returned unchanged** | The answer's content blocks (`thinking`, `text`, `tool_use` and any other type), `stop_reason`, `stop_sequence` and the upstream's `usage` object. In a stream, every event as the upstream sent it. |
 | **Replaced** | The message `id`: it is `msg_` plus the gateway's request ID. |
 | **Not passed on** | The caller's `anthropic-version` and `anthropic-beta` headers. The gateway's SDK sets its own version, so features that need a beta header are refused by the upstream. `client.beta.messages` requests reach the same endpoint and are treated as ordinary ones. |
