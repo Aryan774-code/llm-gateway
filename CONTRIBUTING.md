@@ -59,6 +59,8 @@ streaming responses, limits shared across several processes, and HTTPS terminati
 The maintainer tags `vX.Y.Z` on a green `main`. The tag must equal the version in
 `src/llm_gateway/__init__.py`; the release workflow runs the whole test workflow on
 the tag, stops if anything fails, and then builds the wheel and sdist and attaches them to a GitHub Release with that version's changelog section.
+If that release was already published by hand, the workflow leaves it as it is and only
+adds the files it lacks.
 
 ## Security problems
 
