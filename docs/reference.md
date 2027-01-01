@@ -111,9 +111,10 @@ too. It does not check which model the upstream reports having used, which can d
 - **A budget can be overshot.** The cost of a call is known only once it returns, so a
   request is allowed whenever recorded usage is below the budget. One request can go over
   by its own size, and requests running at the same time do not see each other's cost.
-  The overshoot is at most one request for each one in flight when the budget fills, and
-  at most 40 (the worker thread pool) however many arrive. The load test measures it; see
-  the README. Treat a budget as a brake, not a hard spending cap.
+  The overshoot is at most one request for each one in flight when the budget fills,
+  however many arrive: at most 40 whole answers (the worker thread pool) and 40 streams
+  (further streams of that client wait, and the budget is checked again after the wait).
+  The load test measures it; see the README. Treat a budget as a brake, not a hard spending cap.
 - Usage comes from the SQLite file, so it survives restarts, includes earlier usage from
   the current month, and follows the client name: renaming a client starts it from zero.
 
@@ -252,7 +253,8 @@ A request goes through these steps, and stops at the first that refuses it:
 4. The client's bucket is charged one token. Empty: `429` with `Retry-After`.
 5. The model is worked out. Not offered, or not on the key's allow-list: `403`.
 6. A live cache entry is returned (`X-Cache: HIT`). Identical requests that arrive
-   together wait for the first, so the provider is called once.
+   together wait for the first, so the provider is called once. If the first one fails, or
+   its answer is not one that is cached, the others then call the provider side by side.
 7. A used-up monthly budget: `429` with `Retry-After`.
 8. The provider is called, a usage row is written, and a complete answer is cached. If
    the row cannot be written the request fails with `500` and nothing is cached.
@@ -286,7 +288,9 @@ The steps are those of `POST /v1/chat` with these differences:
   billed as input tokens;
 - responses carry `request-id` as well as `X-Request-ID`, and the message `id` is `msg_`
   plus that ID;
-- a spent budget's `429` carries `x-should-retry: false` (on `/v1/chat` too).
+- a spent budget's `429` carries `x-should-retry: false` (on `/v1/chat` too);
+- a client with a budget that has 40 unfinished streams waits before step 7 of a further
+  one. Nothing is sent to it meanwhile.
 
 With `"stream": true`: the reply is billed from its final usage event when `message_stop`
 arrives; a client that hangs up cancels the upstream call and is billed what the upstream
@@ -319,7 +323,7 @@ On `/v1/messages` the body is the Messages error shape and `error.type` follows 
 | `401` | Missing or wrong key (or metrics token). |
 | `403` | Model not offered, or not on the key's allow-list. |
 | `404` | Unknown path; also `/docs` while `GATEWAY_DOCS` is off. |
-| `413` | Body over `GATEWAY_MAX_BODY_BYTES`, or the upstream called it too large. |
+| `413` | Body over `GATEWAY_MAX_BODY_BYTES`, or the upstream called it too large. The connection is closed after the rest of the body was thrown away (at most 32 MiB or 15 seconds of it). |
 | `422` | Invalid `/v1/chat` body or `since`. Each error has `type`, `loc` and `msg`, never the input. |
 | `429` | One of four things, told apart by `detail`: `Rate limit exceeded`, `Monthly token budget exceeded`, `Too many failed authentication attempts`, or `Upstream provider rate limit reached.` |
 | `500` | A fault in the gateway, such as a usage row that could not be written. The body carries the request ID. |
@@ -339,6 +343,9 @@ On `/v1/messages` the body is the Messages error shape and `error.type` follows 
 | `503` or `529` overloaded | `503` |
 | `401`, `403`, `404` (the gateway's own key or model name) | `502` |
 | Anything else | `502` |
+
+The access log and the metrics also show `499` for a caller that hung up while its stream
+waited for its turn; nobody receives it.
 
 The message never includes the upstream's response body. An `error` event inside an
 upstream stream is mapped by its type the same way (`overloaded_error` as `503`,
