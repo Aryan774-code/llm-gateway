@@ -777,6 +777,48 @@ def test_thinking_and_tool_blocks_pass_through_and_replay(
         assert scripted.streams == 1
 
 
+def test_an_answer_with_citations_is_replayed_with_its_text_events(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    citations = [
+        {
+            "type": "char_location",
+            "cited_text": text,
+            "document_index": 0,
+            "document_title": None,
+            "start_char_index": 0,
+            "end_char_index": len(text),
+        }
+        for text in ("blue", "sky")
+    ]
+    cited = [
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "citations_delta", "citation": c}}
+        for c in citations
+    ]
+    # An upstream may announce the block with a null or an empty list.
+    for announced in ({"citations": []}, {"citations": None}, {}):
+        block = {"type": "text", "text": "", **announced}
+        start = {"type": "content_block_start", "index": 0, "content_block": block}
+        stop = {"type": "content_block_stop", "index": 0}
+        script = [_start(), start, _text("The sky"), _text(" is blue."), *cited, stop]
+        scripted = ScriptedProvider([*script, *TOOL_SCRIPT[-2:]])
+        with TestClient(make_app(provider=scripted), base_url=BASE_URL) as http:
+            shown, messages = [], []
+            for _ in range(2):
+                with sdk(http).messages.stream(
+                    model="mock-1", max_tokens=50, messages=HELLO
+                ) as stream:
+                    shown.append("".join(stream.text_stream))
+                    messages.append(stream.get_final_message())
+            assert scripted.streams == 1
+            assert shown == ["The sky is blue."] * 2
+            assert messages[1].content == messages[0].content
+            assert [c.cited_text for c in messages[1].content[0].citations] == ["blue", "sky"]
+            replayed = sse_events(raw_stream(http, {"messages": HELLO, "max_tokens": 50}).text)
+            deltas = [e["delta"]["type"] for e in replayed if e["type"] == "content_block_delta"]
+            assert deltas == ["text_delta", "citations_delta", "citations_delta"]
+
+
 def test_a_stream_with_an_event_the_gateway_does_not_know_is_passed_on_but_not_cached(
     make_app: Callable[..., FastAPI],
 ) -> None:
@@ -900,7 +942,7 @@ def test_accumulator_rebuilds_the_blocks_of_a_stream() -> None:
         ProviderResult("x", "m", "stop_sequence", 5, 1, stop_sequence="END"),
         _collect(TOOL_SCRIPT).result(),
         ProviderResult(
-            "Cited.",
+            "Cited.Not cited.",
             "m",
             "end_turn",
             1,
@@ -908,6 +950,8 @@ def test_accumulator_rebuilds_the_blocks_of_a_stream() -> None:
             blocks=(
                 {"type": "text", "text": "Cited.", "citations": [{"type": "char_location"}]},
                 {"type": "redacted_thinking", "data": "abc"},
+                {"type": "text", "text": "Not cited.", "citations": None},
+                {"type": "text", "text": "", "citations": []},
             ),
         ),
     ],
