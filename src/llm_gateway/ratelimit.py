@@ -1,11 +1,12 @@
-"""Per-client token-bucket rate limiting."""
+"""Per-client limits: a token bucket for requests, and places for unfinished streams."""
 
 from __future__ import annotations
 
+import asyncio
 import math
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -109,3 +110,88 @@ class TokenBucketLimiter:
                 bucket.tokens -= cost
                 return RateDecision(True, int(bucket.tokens), 0.0)
             return RateDecision(False, int(bucket.tokens), self._retry_after(bucket, cost))
+
+
+@dataclass(eq=False)
+class _Turn:
+    """One caller waiting for a place; ``given`` once it has been handed one."""
+
+    place: asyncio.Future[None]
+    given: bool = False
+
+
+@dataclass
+class _Line:
+    """The places one client has taken, and who waits for the next one."""
+
+    taken: int
+    waiting: deque[_Turn]
+
+
+class Places:
+    """At most ``limit`` places per client; whoever finds none waits, first come first served.
+
+    Made for coroutines: waiting takes up no thread. Places may be taken and
+    given back from different event loops.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self._guard = threading.Lock()
+        self._lines: dict[str, _Line] = {}
+
+    def __len__(self) -> int:
+        """How many clients have a place."""
+        with self._guard:
+            return len(self._lines)
+
+    def take(self, client: str) -> bool:
+        """Take a place if one is free."""
+        with self._guard:
+            return self._take(client)
+
+    def _take(self, client: str) -> bool:
+        line = self._lines.setdefault(client, _Line(0, deque()))
+        if line.taken >= self.limit:
+            return False
+        line.taken += 1
+        return True
+
+    async def wait(self, client: str) -> None:
+        """Take a place, waiting until there is one. Cancelling the wait gives up the turn."""
+        turn = _Turn(asyncio.get_running_loop().create_future())
+        with self._guard:
+            if self._take(client):
+                return
+            line = self._lines[client]
+            line.waiting.append(turn)
+        try:
+            await turn.place
+        except BaseException:
+            with self._guard:
+                if turn in line.waiting:
+                    line.waiting.remove(turn)
+            if turn.given:  # handed over just now, too late to be used
+                self.release(client)
+            raise
+
+    def release(self, client: str) -> None:
+        """Give a place back: to the one who has waited longest, if anybody waits."""
+        with self._guard:
+            line = self._lines[client]
+            while line.waiting:
+                turn = line.waiting.popleft()
+                try:
+                    turn.place.get_loop().call_soon_threadsafe(_hand_over, turn.place)
+                except RuntimeError:  # its event loop is closed, so nobody waits there any more
+                    continue
+                turn.given = True
+                return
+            line.taken -= 1
+            if not line.taken:
+                del self._lines[client]
+
+
+def _hand_over(place: asyncio.Future[None]) -> None:
+    if not place.done():
+        place.set_result(None)

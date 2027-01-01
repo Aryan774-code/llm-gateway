@@ -196,10 +196,12 @@ def replay_events(result: ProviderResult, request_id: str) -> Iterator[StreamEve
         kind = block.get("type")
         deltas: list[dict[str, Any]] = []
         start = block
-        if kind == "text" and set(block) == {"type", "text"}:
-            start = {"type": "text", "text": ""}
+        if kind == "text" and {"type", "text"} <= set(block) <= {"type", "text", "citations"}:
+            citations = block.get("citations") or []
+            start = {**block, "text": "", **({"citations": []} if citations else {})}
             if block["text"]:
                 deltas.append({"type": "text_delta", "text": block["text"]})
+            deltas.extend({"type": "citations_delta", "citation": one} for one in citations)
         elif kind == "tool_use" and isinstance(block.get("input"), dict):
             start = {**block, "input": {}}
             deltas.append({"type": "input_json_delta", "partial_json": json.dumps(block["input"])})
@@ -304,7 +306,7 @@ class StreamAccumulator:
         elif kind == "signature_delta" and isinstance(delta.get("signature"), str):
             block["signature"] = delta["signature"]
         elif kind == "citations_delta" and "citation" in delta:
-            block.setdefault("citations", []).append(delta["citation"])
+            block["citations"] = [*(block.get("citations") or []), delta["citation"]]
         else:
             self.replayable = False
 
