@@ -6,7 +6,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 
 from . import __version__
 from .auth import KeyAuthenticator, extract_key
@@ -55,7 +56,7 @@ from .providers import (
 )
 from .providers.base import ProviderResult
 from .proxy import client_address
-from .ratelimit import TokenBucketLimiter
+from .ratelimit import Places, TokenBucketLimiter
 from .schemas import (
     SCHEMA_VERSION,
     BudgetStatus,
@@ -70,9 +71,15 @@ from .usage import UsageStore, month_bounds
 # Only complete answers are worth replaying; truncated or refused ones are not.
 _CACHEABLE_FINISH_REASONS = frozenset({"end_turn", "stop_sequence"})
 
+#: How many unfinished streams a client with a token budget may have. Usage is
+#: known when a stream ends, so this is what bounds how far a budget is passed.
+_STREAMS_PER_BUDGET = 40
+
 #: How many distinct sources the failed-login limiter remembers at once.
 _AUTH_FAILURE_SOURCES = 10_000
 _PRUNE_INTERVAL_SECONDS = 3600.0
+#: Logged and counted for a caller that hung up before its answer began; it is never received.
+_CLIENT_CLOSED_REQUEST = 499
 _SECONDS_PER_DAY = 86_400.0
 
 
@@ -179,6 +186,53 @@ class _Admitted:
     remaining: int
 
 
+class _LiveResponse(StreamingResponse):
+    """A stream that is wound up before ``on_end`` is called, however it ends."""
+
+    def __init__(
+        self, content: AsyncGenerator[bytes, None], on_end: Callable[[], None], headers: dict[str, str]
+    ) -> None:
+        super().__init__(content, media_type="text/event-stream", headers=headers)
+        self._content = content
+        self._on_end = on_end
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                # When the client goes away while an event is being sent, the
+                # generator is left waiting. Closing it writes its usage row.
+                with anyio.CancelScope(shield=True):
+                    await self._content.aclose()
+            finally:
+                self._on_end()
+
+
+async def _place_or_gone(places: Places, request: Request, client: str) -> bool:
+    """Take a place for ``client``, waiting if need be; false if the caller hung up first."""
+    if places.take(client):
+        return True
+    taken = False
+    try:
+        async with anyio.create_task_group() as group:
+
+            async def watch() -> None:
+                while (await request.receive())["type"] != "http.disconnect":
+                    pass
+                group.cancel_scope.cancel()
+
+            group.start_soon(watch)
+            await places.wait(client)
+            taken = True
+            group.cancel_scope.cancel()
+    except BaseException:
+        if taken:
+            places.release(client)
+        raise
+    return taken
+
+
 def _parse_since(raw: str) -> datetime:
     """Read an ISO 8601 date or time as an aware UTC moment; no offset means UTC."""
     try:
@@ -236,6 +290,7 @@ def create_app(
         settings.cache_ttl_seconds, settings.cache_max_entries, clock=clock
     )
     in_flight = KeyedLocks()
+    stream_places = Places(_STREAMS_PER_BUDGET)
     # Bad keys are counted per source address. The table is bounded so that a
     # flood of sources cannot grow it without limit.
     auth_failures: TokenBucketLimiter | None = None
@@ -492,8 +547,9 @@ def create_app(
 
         cached = False
         if use_cache and cache.ttl_seconds > 0:
-            # Identical requests queue here, so only the first reaches the
-            # provider and the rest are answered from what it cached.
+            # Identical requests wait here for the first one. Only that one
+            # reaches the provider if its answer can be cached; otherwise the
+            # rest call the provider too, all at the same time.
             with in_flight.holding(admitted.cache_key):
                 hit = cache.get(admitted.cache_key)
                 cached = hit is not None
@@ -595,11 +651,7 @@ def create_app(
     def lookup_for_stream(
         admitted: _Admitted, request_id: str, client: str, use_cache: bool
     ) -> ProviderResult | None:
-        """What must happen before a stream starts. Runs in a worker thread.
-
-        Returns a cached answer if there is one. Otherwise checks the budget
-        and returns ``None``: the caller then starts the upstream stream.
-        """
+        """Return the cached answer to a streamed request, if any. Runs in a worker thread."""
         if use_cache:
             hit = cache.get(admitted.cache_key) if cache.ttl_seconds > 0 else None
             metrics.cache_lookups.inc("miss" if hit is None else "hit")
@@ -607,7 +659,6 @@ def create_app(
                 record(hit, client, request_id, cached=True)
                 finish(hit, client, cached=True, stream=True, outcome="replayed")
                 return hit
-        require_budget(client)
         return None
 
     def replayed_stream(
@@ -629,7 +680,7 @@ def create_app(
         request_id: str,
         client: str,
         use_cache: bool,
-    ) -> AsyncIterator[bytes]:
+    ) -> AsyncGenerator[bytes, None]:
         """Pass a provider's events on, then bill and cache the reply.
 
         The usage row is written when ``message_stop`` arrives, before that
@@ -732,22 +783,37 @@ def create_app(
         hit = await run_in_threadpool(lookup_for_stream, admitted, request_id, client, use_cache)
         if hit is not None:
             return replayed_stream(hit, request_id, headers, cached=True)
-        events = backend.stream(admitted.request)
+        has_budget = client in settings.key_monthly_tokens
+        if has_budget and not await _place_or_gone(stream_places, request, client):
+            return Response(status_code=_CLIENT_CLOSED_REQUEST)
+
+        def leave() -> None:
+            if has_budget:
+                stream_places.release(client)
+
         try:
-            # Fetched before the response starts, so that an upstream that
-            # refuses the call outright is an HTTP error, not a broken stream.
-            first = await anext(events)
-        except ProviderError as exc:
-            raise provider_failure(client, exc) from exc
-        except StopAsyncIteration:
-            raise provider_failure(
-                client, ProviderError("The upstream provider sent an empty stream.")
-            ) from None
-        return StreamingResponse(
-            live_stream(events, first, admitted, request_id, client, use_cache),
-            media_type="text/event-stream",
-            headers={**headers, **_SSE_HEADERS, "X-Cache": "MISS"},
-        )
+            if has_budget:
+                # After the wait: the streams waited for have been billed by now.
+                await run_in_threadpool(require_budget, client)
+            events = backend.stream(admitted.request)
+            try:
+                # Fetched before the response starts, so that an upstream that
+                # refuses the call outright is an HTTP error, not a broken stream.
+                first = await anext(events)
+            except ProviderError as exc:
+                raise provider_failure(client, exc) from exc
+            except StopAsyncIteration:
+                raise provider_failure(
+                    client, ProviderError("The upstream provider sent an empty stream.")
+                ) from None
+            return _LiveResponse(
+                live_stream(events, first, admitted, request_id, client, use_cache),
+                on_end=leave,
+                headers={**headers, **_SSE_HEADERS, "X-Cache": "MISS"},
+            )
+        except BaseException:
+            leave()
+            raise
 
     @app.get("/v1/usage", response_model=UsageResponse, response_model_exclude_none=True)
     def usage(

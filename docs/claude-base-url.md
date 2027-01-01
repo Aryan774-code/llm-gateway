@@ -131,7 +131,9 @@ events while it is written. These are the rules:
 - **Billing.** A streamed reply is counted against the budget from its final usage event,
   when `message_stop` arrives. The budget is checked before the stream starts and a
   stream is never cut short by it: the request that crosses the line finishes, and the
-  next one is refused with `429`.
+  next one is refused with `429`. A client with a budget may have 40 unfinished streams at
+  a time. Further ones wait for one of them to end, and the budget is checked after the
+  wait. Clients without a budget, and cache hits, never wait.
 - **Hanging up.** When the client disconnects mid-stream, the gateway cancels the upstream
   call and still records a usage row for what had been used. "Used" is what the upstream
   had reported by then. The Anthropic API reports input tokens at the start and the full
@@ -139,14 +141,14 @@ events while it is written. These are the rules:
   whatever output count had arrived, which is usually less than was generated.
 - **Caching.** A streamed reply is stored only when it completes, and only when the
   gateway understood every event in it. A cache hit on a streaming request is replayed as
-  a complete, well-formed event stream: the same blocks, one delta per block, arriving at
-  once. Streamed and non-streamed requests share entries.
+  a complete, well-formed event stream: the same blocks, one delta for the text and one
+  for each citation, arriving at once. Streamed and non-streamed requests share entries.
 - **Failures.** If the upstream refuses the call before the reply starts, the answer is a
   normal HTTP error. If it fails afterwards, the stream ends with an `error` event (the
   SDK raises `APIStatusError`), the HTTP status stays `200`, and the reply is billed like
   an abandoned one and not cached.
 - **Identical streams are not merged.** Identical non-streaming requests that arrive
-  together share one upstream call; identical streaming requests that arrive together
+  together share one upstream call if its answer can be cached; identical streaming requests that arrive together
   each make their own.
 - **A provider without streaming** (a custom one written for 0.3.0) still answers a
   streaming request: the whole reply is fetched, then sent as one burst of events.
@@ -160,5 +162,7 @@ events while it is written. These are the rules:
 - **Long replies.** A non-streaming request has to finish within
   `GATEWAY_UPSTREAM_TIMEOUT_SECONDS` (60 by default). Stream long replies, or raise it.
 - **Body size.** Requests over `GATEWAY_MAX_BODY_BYTES` (1 MiB by default) get `413`.
-  Raise it for images, documents or long agent transcripts.
+  Raise it for images, documents or long agent transcripts. To let the client finish
+  sending and see that answer, the gateway reads on and throws the rest away, up to 32 MiB
+  or 15 seconds. A body larger or slower than that can look like a dropped connection.
 - **`max_tokens`** is required, as in the Messages API, and may be 1 to 128,000.

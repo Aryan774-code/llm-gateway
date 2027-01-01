@@ -50,7 +50,7 @@ client ──HTTP──> request-id middleware ──> body limit ──> auth �
 | `auth.py` | Extracts the key and checks it in constant time against SHA-256 digests of every configured key |
 | `proxy.py` | Works out the caller's address behind trusted reverse proxies |
 | `ratelimit.py` | Token buckets: one per client for requests, one per source address for failed logins |
-| `cache.py` | The cache key (canonical JSON, SHA-256), an in-memory TTL cache, and per-key locks so identical concurrent requests share one provider call |
+| `cache.py` | The cache key (canonical JSON, SHA-256), an in-memory TTL cache, and the wait that lets identical concurrent requests share one provider call |
 | `usage.py` | SQLite log of requests; totals per client and model; optional retention |
 | `metrics.py` | Thread-safe counters and a histogram in the Prometheus text format |
 | `middleware.py` | Request ID, request metrics, one access-log line per request, and the body size limit |
@@ -88,7 +88,7 @@ Download the wheel (`llm_gateway-<version>-py3-none-any.whl`) from the
 file itself:
 
 ```bash
-pip install ./llm_gateway-0.4.2-py3-none-any.whl   # inside a virtual environment
+pip install ./llm_gateway-0.4.3-py3-none-any.whl   # inside a virtual environment
 ```
 
 A release contains the gateway only; tests, `scripts/loadtest.py` and docs are in the repository.
@@ -107,7 +107,7 @@ captured from a real run; the `date`, `server` and `content-length` headers are 
 
 ```
 $ curl -s http://127.0.0.1:8765/healthz
-{"status":"ok","provider":"mock","version":"0.4.2","schema_version":1}
+{"status":"ok","provider":"mock","version":"0.4.3","schema_version":1}
 ```
 
 A chat request:
@@ -294,14 +294,14 @@ builds the release files and publishes them on the Releases page.
 - **Only `POST /v1/messages` of the Anthropic API is served.** No token counting, batches,
   files or models list, and the caller's `anthropic-beta` header is not passed on.
 - **Non-streaming provider calls are synchronous.** They run in FastAPI's thread pool (40
-  threads), so that bounds concurrency. Identical cacheable requests that arrive together
-  each hold a thread while they wait for the first one's answer.
+  threads), so that bounds concurrency. Identical requests that arrive together each hold
+  a thread while they wait for the first one's answer, and for their own if it is not cached.
 - **Token budgets are soft**: requests in flight can overshoot them ([details](docs/reference.md#per-key-limits)).
 - **A power cut can lose the last few usage rows** ([details](docs/reference.md#usage-database)).
 - **One cache size limit for all clients.** A busy client can evict the entries of others.
 - **A wrong `GATEWAY_TRUSTED_PROXIES`** lets callers choose their own source address.
-- **The body limit is checked before the key**, so anyone can make the gateway read up to
-  `GATEWAY_MAX_BODY_BYTES` of a body.
+- **The body limit is checked before the key**, so anyone can make the gateway hold up to
+  `GATEWAY_MAX_BODY_BYTES` of a body, or read and throw away 32 MiB of a larger one.
 - **Metrics reset on restart** and were not checked with a real Prometheus server.
   Cache hits still spend a rate-limit token, and `/v1/usage` is not rate limited.
 - **Keys are static.** No rotation, expiry or admin API; secrets are held in memory.

@@ -26,7 +26,8 @@ guaranteed response time and no bounty. Only the latest release gets fixes.
 - **Clients are separated.** Usage is reported per key, and cached answers are per client
   by default, so one client cannot learn from `X-Cache` what another one asked.
 - **Request bodies are bounded** (`413` over 1 MiB by default), and validation errors do
-  not echo the input.
+  not echo the input. The rest of a refused body is thrown away as it arrives, for at most
+  32 MiB or 15 seconds.
 - **Logs and metrics carry no prompts, answers or keys.** Request IDs supplied by callers
   are restricted to a safe alphabet. Metric labels come from fixed sets.
 - **Nothing is open by default except `/healthz`.** `/metrics` needs its own token;
@@ -47,7 +48,8 @@ guaranteed response time and no bounty. Only the latest release gets fixes.
 - **Limits are per process.** Several workers or replicas each have their own rate
   limits, lock-outs and cache.
 - **It is not a denial-of-service shield.** Anyone who can reach the port can make it read
-  up to `GATEWAY_MAX_BODY_BYTES` per request before the key is checked, and the
+  up to `GATEWAY_MAX_BODY_BYTES` per request before the key is checked, or receive and
+  throw away up to 32 MiB of a body it has refused, and the
   failed-login table forgets the least recently seen of more than 10,000 addresses.
 - **A wrongly configured `GATEWAY_TRUSTED_PROXIES` defeats the failed-login limit.** If a
   listed address can be used by untrusted parties, or the proxy forwards the client's

@@ -95,16 +95,18 @@ class TTLCache(Generic[V]):
 
 
 class KeyedLocks:
-    """One lock per key, created on demand and dropped when nobody holds it.
+    """Lets the first caller for a key go ahead alone, and then everyone who waited.
 
     Used so that concurrent identical requests reach the provider once: the
-    first caller holds the key's lock while it calls upstream and fills the
-    cache, and the others wait, then find the cached answer.
+    first caller holds the key while it calls upstream and fills the cache,
+    and the others wait, then find the cached answer. If there is none (the
+    call failed, or the answer may not be cached) they go on side by side:
+    waiting for each other would gain nothing.
     """
 
     def __init__(self) -> None:
         self._guard = threading.Lock()
-        self._locks: dict[str, tuple[threading.Lock, int]] = {}
+        self._locks: dict[str, threading.Event] = {}
 
     def __len__(self) -> int:
         with self._guard:
@@ -112,17 +114,18 @@ class KeyedLocks:
 
     @contextmanager
     def holding(self, key: str) -> Iterator[None]:
-        """Hold the lock for ``key`` for the duration of the ``with`` block."""
+        """Hold ``key`` for the ``with`` block, or wait until the one who holds it is done."""
         with self._guard:
-            lock, waiters = self._locks.get(key, (threading.Lock(), 0))
-            self._locks[key] = (lock, waiters + 1)
+            holder = self._locks.get(key)
+            if holder is None:
+                done = self._locks[key] = threading.Event()
+        if holder is not None:
+            holder.wait()
+            yield
+            return
         try:
-            with lock:
-                yield
+            yield
         finally:
             with self._guard:
-                lock, waiters = self._locks[key]
-                if waiters <= 1:
-                    del self._locks[key]
-                else:
-                    self._locks[key] = (lock, waiters - 1)
+                del self._locks[key]
+            done.set()

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -13,7 +16,7 @@ from llm_gateway.cache import TTLCache, request_hash
 from llm_gateway.config import DEFAULT_MODEL, ConfigError, Settings, parse_api_keys
 from llm_gateway.middleware import resolve_request_id
 from llm_gateway.providers import MockProvider, ProviderMessage, ProviderRequest, build_provider
-from llm_gateway.ratelimit import TokenBucketLimiter
+from llm_gateway.ratelimit import Places, TokenBucketLimiter
 from llm_gateway.usage import UsageStore
 
 from .conftest import FakeClock
@@ -283,3 +286,60 @@ def test_mock_provider_is_deterministic_and_respects_max_tokens() -> None:
     short = provider.complete(_request("a b c d e f", max_tokens=4))
     assert short.finish_reason == "max_tokens"
     assert short.output_tokens == 4
+
+
+# --- places for unfinished streams -----------------------------------------
+
+
+def test_places_are_handed_on_in_order_and_a_cancelled_wait_gives_up_its_turn() -> None:
+    async def scenario() -> list[str]:
+        places = Places(1)
+        order: list[str] = []
+
+        async def visit(name: str) -> None:
+            await places.wait("alice")
+            order.append(name)
+            await asyncio.sleep(0)
+            places.release("alice")
+
+        assert places.take("alice") and not places.take("alice")
+        assert places.take("bob")  # everyone has places of their own
+        places.release("bob")
+        visits = [asyncio.create_task(visit(name)) for name in "abcd"]
+        await asyncio.sleep(0)
+        visits[0].cancel()  # still waiting
+        await asyncio.sleep(0)
+        places.release("alice")
+        visits[1].cancel()  # cancelled in the moment the place is handed to it
+        await asyncio.gather(*visits, return_exceptions=True)
+        assert len(places) == 0
+        return order
+
+    assert asyncio.run(asyncio.wait_for(scenario(), 10)) == ["c", "d"]
+
+
+def test_places_work_across_event_loops_and_skip_one_that_was_closed() -> None:
+    places = Places(1)
+    assert places.take("alice")
+    loop = asyncio.new_event_loop()
+    loop.set_exception_handler(lambda *_: None)  # it would report the abandoned task
+    abandoned = loop.create_task(places.wait("alice"))
+    loop.run_until_complete(asyncio.sleep(0))
+    loop.close()  # with the wait unfinished
+
+    async def wait() -> None:
+        await asyncio.wait_for(places.wait("alice"), 10)
+
+    other = threading.Thread(target=lambda: asyncio.run(wait()))
+    other.start()
+    deadline = time.monotonic() + 10
+    while len(places._lines["alice"].waiting) < 2:
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    places.release("alice")
+    other.join(10)
+    assert not other.is_alive()
+    abandoned.get_coro().close()  # what the garbage collector does with it: it never had a place
+    assert not places.take("alice")
+    places.release("alice")
+    assert len(places) == 0

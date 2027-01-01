@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.3 - 2027-01-01
+
+### Changes you may notice
+
+- **A client with a monthly budget may have 40 unfinished streams at a time.** Further
+  ones wait until one ends, and the budget is checked after the wait. Clients without a
+  budget, cache hits and whole answers are not affected.
+- Identical requests that arrive together can now reach the provider at the same time,
+  when the first answer is not one that is cached (a tool call, `max_tokens`) or fails.
+  The number of calls is the same as before.
+- A connection with a body that is too large stays open a little longer: for at most
+  32 MiB or 15 seconds of the rest of that body.
+
+### Fixed
+
+- **A body over the limit often looked like a network error instead of a `413`.** The
+  connection was closed while the client was still sending, which resets it. Of 20 tries
+  each with the Anthropic SDK, 17 saw the `413` at 1.5 MB, 13 at 3 MB and none at 10 or
+  25 MB; now all do. The rest of the body is read and thrown away, so memory use does not
+  grow.
+- **Streams could overshoot a budget without limit.** The reference named 40 requests in
+  flight as the ceiling, which was true for whole answers only: 300 streams sent at once
+  were all answered, for 61,500 tokens on a budget of 1,000. Now 40 are.
+- **Identical requests waited for each other one by one** when their answer could not be
+  cached. Ten tool calls of half a second took five seconds for the last one, and each
+  held a worker thread, which slowed down other clients too. Now it takes one second.
+- **A cached answer with citations was replayed without text events.** Its text was sent
+  whole at the start of the block, so a client that shows `text_delta` events showed
+  nothing. It is now sent as a text delta and one delta for each citation.
+
 ## 0.4.2 - 2026-12-31
 
 ### Security

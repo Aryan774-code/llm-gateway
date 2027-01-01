@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 
+import anyio
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -21,6 +22,11 @@ REQUEST_ID_HEADER = "X-Request-ID"
 #: and its responses also carry the ``request-id`` header that API uses.
 MESSAGES_PATH = "/v1/messages"
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+#: How much of a refused body is still read, and for how long, so that the
+#: client gets to see the ``413``.
+DISCARD_MAX_BYTES = 32 * 1024 * 1024
+DISCARD_MAX_SECONDS = 15.0
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -92,6 +98,11 @@ class BodyLimitMiddleware:
     body is read. A body with no declared length (chunked) is counted as it
     arrives and refused as soon as it passes the limit, so the gateway never
     holds more than ``max_bytes`` of one request in memory.
+
+    The answer is sent at once. What the client is still sending is then read
+    and thrown away, up to ``DISCARD_MAX_BYTES`` and ``DISCARD_MAX_SECONDS``:
+    closing a connection with unread data on it resets it, and most clients
+    would report that instead of the ``413``.
     """
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:
@@ -110,7 +121,7 @@ class BodyLimitMiddleware:
             return len(digits) > len(limit)
         return int(digits) > self.max_bytes
 
-    async def _refuse(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def _refuse(self, scope: Scope, receive: Receive, send: Send, *, unread: bool) -> None:
         message = f"Request body is larger than {self.max_bytes} bytes"
         content: dict[str, object] = {"detail": message}
         if scope.get("path") == MESSAGES_PATH:
@@ -118,25 +129,48 @@ class BodyLimitMiddleware:
         response = JSONResponse(
             status_code=413, content=content, headers={"Connection": "close"}
         )
-        await response(scope, receive, send)
+        # The response is complete for the client: it has its Content-Length. It
+        # is only ended here, which closes the connection, after the discarding.
+        await send(
+            {"type": "http.response.start", "status": 413, "headers": response.raw_headers}
+        )
+        await send({"type": "http.response.body", "body": response.body, "more_body": True})
+        if unread:
+            await self._discard(receive)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def _discard(self, receive: Receive) -> None:
+        """Read the rest of a body without keeping it, within the limits."""
+        discarded = 0
+        with anyio.move_on_after(DISCARD_MAX_SECONDS):
+            while discarded < DISCARD_MAX_BYTES:
+                message = await receive()
+                if message["type"] != "http.request" or not message.get("more_body", False):
+                    return
+                discarded += len(message.get("body", b""))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        for name, value in scope.get("headers", ()):
+        headers = scope.get("headers", ())
+        for name, value in headers:
             if name == b"content-length":
                 declared = value.decode("latin-1").strip()
                 if declared.isascii() and declared.isdigit() and self._over_limit(declared):
-                    await self._refuse(scope, receive, send)
+                    # A client that asks first (curl does) sends nothing after a refusal.
+                    asks = any(n == b"expect" for n, _ in headers)
+                    await self._refuse(scope, receive, send, unread=not asks)
                     return
         received = 0
+        more_body = True
         started = False
 
         async def limited_receive() -> Message:
-            nonlocal received
+            nonlocal received, more_body
             message = await receive()
             if message["type"] == "http.request":
+                more_body = message.get("more_body", False)
                 received += len(message.get("body", b""))
                 if received > self.max_bytes:
                     raise _BodyTooLarge
@@ -153,4 +187,4 @@ class BodyLimitMiddleware:
         except _BodyTooLarge:
             if started:
                 raise
-            await self._refuse(scope, receive, send)
+            await self._refuse(scope, receive, send, unread=more_body)

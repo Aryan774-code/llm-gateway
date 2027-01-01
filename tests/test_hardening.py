@@ -111,6 +111,40 @@ def test_concurrent_different_or_uncached_requests_are_not_merged(
         assert slow.calls == 7
 
 
+class NotCacheable(SlowProvider):
+    """After the first call, no call returns before all ``others`` are in the provider."""
+
+    def __init__(self, others: int, finish_reason: str, error: ProviderError | None = None) -> None:
+        super().__init__(finish_reason)
+        self.error = error
+        self.together = threading.Barrier(others)
+
+    def complete(self, request: ProviderRequest) -> ProviderResult:
+        result = super().complete(request)
+        if self.calls > 1:
+            self.together.wait(timeout=5)
+            return result
+        time.sleep(0.5)  # the others queue up behind this one
+        if self.error is not None:
+            raise self.error
+        return result
+
+
+@pytest.mark.parametrize("finish_reason", ["tool_use", "max_tokens", "failed"])
+def test_identical_requests_go_on_together_when_the_first_answer_is_not_cached(
+    make_app: Callable[..., FastAPI], finish_reason: str
+) -> None:
+    error = ProviderError("Timed out.", status_code=504) if finish_reason == "failed" else None
+    provider = NotCacheable(5, finish_reason, error)
+    if error is not None:
+        provider.finish_reason = "max_tokens"
+    with TestClient(make_app(provider=provider)) as client:
+        results = _fire(client, [chat_body("same question")] * 6)
+    statuses = sorted(status for status, _ in results)
+    assert statuses == [200] * 5 + [504 if error else 200]
+    assert provider.calls == 6  # one call after the other would have broken the barrier
+
+
 def test_keyed_locks_are_dropped_when_unused() -> None:
     locks = KeyedLocks()
     with locks.holding("a"), locks.holding("b"):
