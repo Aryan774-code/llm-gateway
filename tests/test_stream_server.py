@@ -275,8 +275,9 @@ def test_streams_of_a_client_with_a_budget_wait_and_then_see_what_was_spent(
 ) -> None:
     monkeypatch.setattr(app_module, "_STREAMS_PER_BUDGET", 2, raising=False)
     provider = HeldProvider()
-    # One stream costs about 400 tokens: two of them use the budget up.
-    app = make_app(provider=provider, key_monthly_tokens={"alice": 500})
+    # One stream costs 403 tokens and so uses the budget up. With a larger budget a
+    # third stream could rightly start between the ends of the first two.
+    app = make_app(provider=provider, key_monthly_tokens={"alice": 400})
     with serving(app) as port:
         alice = [_open_stream(port) for _ in range(6)]
         _wait_for(lambda: provider.running >= 2, "no stream was started")
