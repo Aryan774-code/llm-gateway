@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.4 - 2027-01-02
+
+### Fixed
+
+- **A stream whose client hung up before the first event kept running.** The gateway
+  noticed only when the first event came. Until then the upstream call stayed open, and so
+  did the client's place among its 40 unfinished streams: after 40 such hang-ups the next
+  stream of a client with a budget had to wait. The call is now cancelled at once, with
+  and without a budget.
+- **A large body could hide a `401`, `404` or other refusal behind a network error.** With
+  `Connection: close`, 39 of 40 requests with a wrong key and a body of 20 MB ended in a
+  reset connection. The rest of the body is now read and thrown away first, as for a
+  `413`, for at most 32 MiB or 15 seconds.
+- **A cached answer with a server tool call was replayed without its input.** The input of
+  a `server_tool_use` block, such as a web search, was sent whole at the start of the
+  block, so a client that collects `input_json_delta` events got an empty one. It is now
+  sent as a delta, as for `tool_use`. The same goes for `mcp_tool_use`.
+
+### Changes you may notice
+
+- A client that hangs up before the first event is logged and counted with status `499`
+  instead of `200`. It is billed what the upstream had reported, which is usually nothing.
+- A connection whose request was refused before its body was read can stay open until the
+  rest of the body has arrived, within the same limits. The answer itself is not delayed.
+
 ## 0.4.3 - 2027-01-01
 
 ### Changes you may notice
