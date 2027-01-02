@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.5 - 2027-01-02
+
+### Fixed
+
+- **A stream is no longer silent for minutes while the model thinks.** The Anthropic API
+  sends `ping` events in such a pause, but the SDK the gateway uses does not hand them on.
+  So a client or a proxy that gives up after 30 or 60 seconds without a byte cut the
+  reply off. The gateway now sends a `ping` after 15 seconds of silence. Before the first
+  event it still cannot send anything.
+- **Fields such as `stop_details` and `container` were missing from answers.** An answer
+  that was not streamed, and any answer from the cache, had only the fields the gateway
+  knew. Now every field of the message is passed on, also ones that are new. `id` stays the
+  gateway's own.
+- **`GATEWAY_TRUSTED_PROXIES="::ffff:10.0.0.5"` had no effect.** The address was accepted
+  but never matched, so all callers behind that proxy shared one allowance for wrong keys,
+  and one of them could lock out the others.
+- **A `413` on `/v1/messages` has its `request_id` in the body,** as the other errors do.
+- **A number such as `1e999` in a request is a `400`.** With the Anthropic provider it was
+  a `502`, as if the upstream had failed. `NaN` was a `400` already.
+- **`usage` and `check` no longer fail on Windows when a client name has characters that
+  the code page lacks** and the output goes to a file or a pipe. They stopped with a
+  `UnicodeEncodeError`.
+
+### Changes you may notice
+
+- A stream can have `ping` events. The Anthropic SDKs skip them. A client of your own that
+  reads the events has to ignore them, as the Messages API asks of every client.
+- An answer with a `container` is no longer cached. The container belongs to one
+  conversation and expires, so it is of no use in a copy of the answer.
+- On Windows, output that goes to a file or a pipe is UTF-8. `PYTHONIOENCODING=cp1252`
+  gives the old encoding back. `--json` is plain ASCII as before.
+
 ## 0.4.4 - 2027-01-02
 
 ### Fixed
