@@ -29,6 +29,9 @@ python -m llm_gateway ...                                             # the same
 With `--json` a command prints one JSON object on one line and nothing else on stdout. The
 shapes are in the [integration page](integration.md#commands-with-json-output).
 
+On Windows, output that goes to a file or a pipe is UTF-8, unless `PYTHONIOENCODING` names
+another encoding.
+
 Everything else is set with environment variables. The gateway does not read `.env` files
 itself; `.env.example` lists the common variables for tools that do.
 
@@ -177,6 +180,8 @@ export GATEWAY_TRUSTED_PROXIES="10.0.0.5,172.16.0.0/12,::1"
   every machine on it to tell the truth.
 - The header is used for the failed-login limit only. Rate limits, budgets and usage go by
   the API key.
+- An IPv4 address may be written as IPv6, as some servers report it: `::ffff:10.0.0.5` is
+  `10.0.0.5`, and `::ffff:10.0.0.0/120` is `10.0.0.0/24`. Either form matches both.
 - When started with `llm-gateway`, uvicorn's own `--forwarded-allow-ips` handling is
   switched off, so this setting is the only rule. If you run the application under another
   ASGI server, turn its proxy-header handling off as well.
@@ -288,6 +293,7 @@ The steps are those of `POST /v1/chat` with these differences:
   billed as input tokens;
 - responses carry `request-id` as well as `X-Request-ID`, and the message `id` is `msg_`
   plus that ID;
+- an answer with a `container` is not cached;
 - a spent budget's `429` carries `x-should-retry: false` (on `/v1/chat` too);
 - a client with a budget that has 40 unfinished streams waits before step 7 of a further
   one. Nothing is sent to it meanwhile.
@@ -295,7 +301,8 @@ The steps are those of `POST /v1/chat` with these differences:
 With `"stream": true`: the reply is billed from its final usage event when `message_stop`
 arrives; a client that hangs up, also before the first event, cancels the upstream call and
 is billed what the upstream had reported; a failure after the first event ends the stream
-with an `error` event under status `200`; only complete, fully understood streams are cached; a cache hit is replayed
+with an `error` event under status `200`; a stream that is silent for 15 seconds gets a
+`ping`; only complete, fully understood streams are cached; a cache hit is replayed
 as a whole event stream. The [base URL page](claude-base-url.md#streaming) has the detail.
 
 ### `GET /v1/usage`

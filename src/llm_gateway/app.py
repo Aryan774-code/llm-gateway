@@ -20,7 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
 from . import __version__
 from .auth import KeyAuthenticator, extract_key
@@ -74,6 +74,13 @@ _CACHEABLE_FINISH_REASONS = frozenset({"end_turn", "stop_sequence"})
 #: How many unfinished streams a client with a token budget may have. Usage is
 #: known when a stream ends, so this is what bounds how far a budget is passed.
 _STREAMS_PER_BUDGET = 40
+
+#: A stream that has said nothing for this long gets a ``ping``. Proxies and clients
+#: often give up on a connection after 30 or 60 seconds without a byte.
+_PING_SECONDS = 15.0
+_PING = encode_event({"type": "ping"})
+#: What the last event of a stream starts with. Nothing is sent after it.
+_LAST_EVENTS = (b"event: message_stop\n", b"event: error\n")
 
 #: How many distinct sources the failed-login limiter remembers at once.
 _AUTH_FAILURE_SOURCES = 10_000
@@ -186,8 +193,23 @@ class _Admitted:
     remaining: int
 
 
+def _cacheable(result: ProviderResult) -> bool:
+    """Whether an answer may be given to somebody else who asks the same.
+
+    One with a ``container`` may not: it names a sandbox of the upstream that
+    belongs to this conversation, holds its files and stops existing after a while.
+    """
+    container = (result.extra or {}).get("container")
+    return result.finish_reason in _CACHEABLE_FINISH_REASONS and container is None
+
+
 class _LiveResponse(StreamingResponse):
-    """A stream that is wound up before ``on_end`` is called, however it ends."""
+    """A stream that is wound up before ``on_end`` is called, however it ends.
+
+    While the provider says nothing, a ``ping`` is sent now and then. That
+    happens here, beside the generator and not in it: waiting for the next event
+    is never interrupted, and a ping is no part of the reply.
+    """
 
     def __init__(
         self, content: AsyncGenerator[bytes, None], on_end: Callable[[], None], headers: dict[str, str]
@@ -197,8 +219,18 @@ class _LiveResponse(StreamingResponse):
         self._on_end = on_end
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        failure: Exception | None = None
+        sender = _PingingSender(send)
         try:
-            await super().__call__(scope, receive, send)
+            async with anyio.create_task_group() as group:
+                group.start_soon(sender.ping_while_silent)
+                try:
+                    await super().__call__(scope, receive, sender.send)
+                except Exception as exc:  # noqa: BLE001 - raised below, where no task group wraps it
+                    failure = exc
+                group.cancel_scope.cancel()
+            if failure is not None:
+                raise failure
         finally:
             try:
                 # When the client goes away while an event is being sent, the
@@ -207,6 +239,46 @@ class _LiveResponse(StreamingResponse):
                     await self._content.aclose()
             finally:
                 self._on_end()
+
+
+class _PingingSender:
+    """Passes the messages of one response on, with a ``ping`` after each long silence."""
+
+    def __init__(self, send: Send) -> None:
+        self._send = send
+        self._one_at_a_time = anyio.Lock()
+        self._last_sent: float | None = None  # unknown until the response has started
+        self._ended = False
+
+    async def send(self, message: Message) -> None:
+        async with self._one_at_a_time:
+            if message.get("body", b"").startswith(_LAST_EVENTS) or (
+                message["type"] == "http.response.body" and not message.get("more_body", False)
+            ):
+                self._ended = True
+            await self._send(message)
+            self._last_sent = anyio.current_time()
+
+    async def ping_while_silent(self) -> None:
+        """Runs beside the response until it is cancelled or the last event is sent."""
+        while not self._ended:
+            if self._last_sent is None:
+                await anyio.sleep(_PING_SECONDS)
+                continue
+            wait = self._last_sent + _PING_SECONDS - anyio.current_time()
+            if wait > 0:
+                await anyio.sleep(wait)
+                continue
+            async with self._one_at_a_time:  # a slow reader may still be taking an event
+                if self._ended or self._last_sent + _PING_SECONDS > anyio.current_time():
+                    continue
+                try:
+                    await self._send(
+                        {"type": "http.response.body", "body": _PING, "more_body": True}
+                    )
+                except Exception:  # noqa: BLE001 - the next event finds out that the client has gone
+                    return
+                self._last_sent = anyio.current_time()
 
 
 async def _cancel_when_gone(request: Request, scope: anyio.CancelScope) -> None:
@@ -579,7 +651,7 @@ def create_app(
                 metrics.cache_lookups.inc("hit" if cached else "miss")
                 if hit is None:
                     result = call_provider()
-                    if result.finish_reason in _CACHEABLE_FINISH_REASONS:
+                    if _cacheable(result):
                         cache.set(admitted.cache_key, result)
                 else:
                     result = hit
@@ -733,11 +805,7 @@ def create_app(
                     result = collected.result()
                     record(result, client, request_id, cached=False)
                     recorded = True
-                    if (
-                        use_cache
-                        and collected.replayable
-                        and result.finish_reason in _CACHEABLE_FINISH_REASONS
-                    ):
+                    if use_cache and collected.replayable and _cacheable(result):
                         cache.set(admitted.cache_key, result)
                     outcome = "completed"
                     yield encode_event(event)

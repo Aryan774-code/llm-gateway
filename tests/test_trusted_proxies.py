@@ -40,6 +40,22 @@ def test_addresses_and_networks_are_accepted() -> None:
     ]
 
 
+def test_an_ipv4_address_written_as_ipv6_is_the_ipv4_address() -> None:
+    parsed = parse_trusted_proxies(
+        "::ffff:10.0.0.5,::ffff:192.168.0.0/120,::ffff:a00:0/104,::/0,::fffe:0:0/96"
+    )
+    assert [str(net) for net in parsed] == [
+        "10.0.0.5/32",
+        "192.168.0.0/24",
+        "10.0.0.0/8",
+        "::/0",
+        "::fffe:0:0/96",
+    ]
+    for peer in ("10.0.0.5", "::ffff:10.0.0.5"):  # a server on :: reports the second form
+        assert client_address(peer, ["198.51.100.7"], nets("::ffff:10.0.0.5")) == "198.51.100.7"
+    assert client_address("10.0.0.6", ["198.51.100.7"], nets("::ffff:10.0.0.5")) == "10.0.0.6"
+
+
 @pytest.mark.parametrize("raw", ["proxy.internal", "10.0.0.5/40", "10.0.0.5/24", "*", "1.2.3"])
 def test_anything_else_is_a_configuration_error(raw: str) -> None:
     with pytest.raises(ConfigError, match="GATEWAY_TRUSTED_PROXIES"):

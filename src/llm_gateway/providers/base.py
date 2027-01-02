@@ -11,6 +11,12 @@ from typing import Any, Protocol, runtime_checkable
 #: and so on.
 StreamEvent = dict[str, Any]
 
+#: The fields of a ``Message`` that :class:`ProviderResult` has a place of its own
+#: for, or that the gateway sets itself. Any other field is an extra one.
+MESSAGE_FIELDS = frozenset(
+    {"id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"}
+)
+
 
 @dataclass(frozen=True)
 class ProviderMessage:
@@ -48,7 +54,8 @@ class ProviderResult:
     The optional fields carry what ``POST /v1/messages`` needs to answer in
     the Messages shape: the content blocks as the upstream returned them
     (``None`` means one text block holding ``content``), the stop sequence
-    that ended the reply, and the upstream's own ``usage`` object.
+    that ended the reply, the upstream's own ``usage`` object, and in ``extra``
+    every other field of the message, such as ``stop_details`` or ``container``.
     """
 
     content: str
@@ -59,6 +66,7 @@ class ProviderResult:
     blocks: tuple[Mapping[str, Any], ...] | None = None
     stop_sequence: str | None = None
     usage: Mapping[str, Any] | None = None
+    extra: Mapping[str, Any] | None = None
 
 
 class ProviderError(Exception):

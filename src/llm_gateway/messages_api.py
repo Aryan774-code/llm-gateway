@@ -9,17 +9,22 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from collections.abc import Iterator, Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .providers.base import ProviderMessage, ProviderResult, StreamEvent
+from .providers.base import MESSAGE_FIELDS, ProviderMessage, ProviderResult, StreamEvent
 
 #: Fields of the body the gateway reads itself; everything else is passed on.
 _OWN_FIELDS = frozenset({"model", "max_tokens", "stream"})
 #: Content blocks whose ``input`` is streamed as ``input_json_delta`` events.
 _TOOL_INPUT_BLOCKS = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
+#: Fields of a message that a stream sends at its end: in the ``delta`` of
+#: ``message_delta``, and beside it. Every other one is in ``message_start``.
+_DELTA_FIELDS = frozenset({"container", "stop_details"})
+_BESIDE_DELTA_FIELDS = frozenset({"context_management", "input_transformations"})
 _CACHE_TOKEN_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
 
 #: ``error.type`` for each status the gateway answers with.
@@ -114,7 +119,13 @@ def passthrough_params(raw: bytes) -> dict[str, Any]:
     def refuse(constant: str) -> Any:
         raise ValueError(f"{constant} is not a JSON number")
 
-    data = json.loads(raw, parse_constant=refuse)
+    def finite(number: str) -> float:
+        value = float(number)
+        if not math.isfinite(value):  # 1e999
+            raise ValueError("a number is too large")
+        return value
+
+    data = json.loads(raw, parse_constant=refuse, parse_float=finite)
     params = {key: value for key, value in data.items() if key not in _OWN_FIELDS}
     # Fails for lone surrogates, which neither a hash nor the upstream can take.
     json.dumps(params, ensure_ascii=False).encode("utf-8")
@@ -142,6 +153,11 @@ def _stop_reason(result: ProviderResult) -> str | None:
     return None if result.finish_reason == "unknown" else result.finish_reason
 
 
+def _extra(result: ProviderResult) -> dict[str, Any]:
+    """The fields of the message that the gateway only passes on, never one of its own."""
+    return {k: v for k, v in (result.extra or {}).items() if k not in MESSAGE_FIELDS}
+
+
 def message_body(result: ProviderResult, request_id: str) -> dict[str, Any]:
     """Build the ``Message`` object that answers a non-streaming request."""
     return {
@@ -153,6 +169,7 @@ def message_body(result: ProviderResult, request_id: str) -> dict[str, Any]:
         "stop_reason": _stop_reason(result),
         "stop_sequence": result.stop_sequence,
         "usage": _usage(result),
+        **_extra(result),
     }
 
 
@@ -181,6 +198,9 @@ def replay_events(result: ProviderResult, request_id: str) -> Iterator[StreamEve
     arrives at once, in the same event order as a live stream.
     """
     usage = _usage(result)
+    extra = _extra(result)
+    in_delta = {name: extra.pop(name) for name in _DELTA_FIELDS & set(extra)}
+    beside_delta = {name: extra.pop(name) for name in _BESIDE_DELTA_FIELDS & set(extra)}
     yield {
         "type": "message_start",
         "message": {
@@ -192,6 +212,7 @@ def replay_events(result: ProviderResult, request_id: str) -> Iterator[StreamEve
             "stop_reason": None,
             "stop_sequence": None,
             "usage": {**usage, "output_tokens": 0},
+            **extra,
         },
     }
     for index, block in enumerate(_blocks(result)):
@@ -219,8 +240,13 @@ def replay_events(result: ProviderResult, request_id: str) -> Iterator[StreamEve
         yield {"type": "content_block_stop", "index": index}
     yield {
         "type": "message_delta",
-        "delta": {"stop_reason": _stop_reason(result), "stop_sequence": result.stop_sequence},
+        "delta": {
+            "stop_reason": _stop_reason(result),
+            "stop_sequence": result.stop_sequence,
+            **in_delta,
+        },
         "usage": {"output_tokens": usage.get("output_tokens", result.output_tokens)},
+        **beside_delta,
     }
     yield {"type": "message_stop"}
 
@@ -245,6 +271,7 @@ class StreamAccumulator:
         self.finish_reason = "unknown"
         self.stop_sequence: str | None = None
         self.usage: dict[str, Any] = {}
+        self.extra: dict[str, Any] = {}
         self._blocks: dict[int, dict[str, Any]] = {}
         self._json: dict[int, str] = {}
 
@@ -259,6 +286,7 @@ class StreamAccumulator:
                     self.model = message["model"]
                 if isinstance(message.get("usage"), dict):
                     self.usage.update(message["usage"])
+                self.extra.update({k: v for k, v in message.items() if k not in MESSAGE_FIELDS})
         elif kind == "content_block_start":
             index, block = event.get("index"), event.get("content_block")
             if isinstance(index, int) and isinstance(block, dict):
@@ -282,9 +310,8 @@ class StreamAccumulator:
                     self.finish_reason = delta["stop_reason"]
                 if isinstance(delta.get("stop_sequence"), str):
                     self.stop_sequence = delta["stop_sequence"]
-                extra = set(delta) - {"stop_reason", "stop_sequence"}
-                if any(delta[name] is not None for name in extra):
-                    self.replayable = False
+                self._late_fields(delta, _DELTA_FIELDS, {"stop_reason", "stop_sequence"})
+            self._late_fields(event, _BESIDE_DELTA_FIELDS, {"type", "delta", "usage"})
             if isinstance(event.get("usage"), dict):
                 # Cumulative: later figures replace earlier ones.
                 self.usage.update({k: v for k, v in event["usage"].items() if v is not None})
@@ -292,6 +319,16 @@ class StreamAccumulator:
             self.complete = True
         elif kind != "ping":
             self.replayable = False
+
+    def _late_fields(self, sent: dict[str, Any], known: frozenset[str], handled: set[str]) -> None:
+        """Keep the fields of the message that come with ``message_delta``."""
+        for name in set(sent) - handled:
+            value = sent[name]
+            if name in known:
+                if value is not None or name not in self.extra:
+                    self.extra[name] = value
+            elif value is not None:
+                self.replayable = False
 
     def _delta(self, index: Any, delta: Any) -> None:
         block = self._blocks.get(index) if isinstance(index, int) else None
@@ -341,4 +378,5 @@ class StreamAccumulator:
             blocks=blocks,
             stop_sequence=self.stop_sequence,
             usage=dict(self.usage),
+            extra=dict(self.extra),
         )

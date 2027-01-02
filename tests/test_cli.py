@@ -170,6 +170,47 @@ def test_usage_command_reads_what_the_gateway_wrote(
     assert json.loads(capsys.readouterr().out)["since"] == "2026-12-01T07:30:00+00:00"
 
 
+CLIENT = "\u65e5\u672c \u2713"
+
+
+@pytest.fixture
+def run_program(tmp_path):  # type: ignore[no-untyped-def]
+    """Run a command in a process of its own, with a client whose name is not in any code page."""
+    import os
+
+    from llm_gateway.usage import UsageStore
+
+    store = UsageStore(str(tmp_path / "usage.db"))
+    store.record(request_id="r", client=CLIENT, provider="mock", model="mock-1",
+                 input_tokens=3, output_tokens=4, cached=False)  # fmt: skip
+    store.close()
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("GATEWAY_", "ANTHROPIC_")) and name not in ("PYTHONUTF8", "PYTHONIOENCODING")
+    }
+    env |= {"GATEWAY_DB_PATH": str(tmp_path / "usage.db"), "GATEWAY_API_KEYS": f"{CLIENT}:a-secret"}
+
+    def run(*argv: str, **variables: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([sys.executable, "-m", "llm_gateway", *argv], env={**env, **variables},
+                              capture_output=True, timeout=60, check=False)  # fmt: skip
+
+    return run
+
+
+@pytest.mark.parametrize("command", ["usage", "check"])
+def test_any_client_name_can_be_printed_to_a_file_or_a_pipe(run_program, command: str) -> None:  # type: ignore[no-untyped-def]
+    result = run_program(command)
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert CLIENT in result.stdout.decode("utf-8")
+
+
+def test_an_encoding_that_was_asked_for_is_used(run_program) -> None:  # type: ignore[no-untyped-def]
+    result = run_program("usage", PYTHONIOENCODING="latin-1")
+    assert (result.returncode, result.stderr) == (0, b"")
+    assert b"?? ?" in result.stdout
+
+
 def test_usage_command_input_errors_are_exit_code_1(
     clean_env: None, capsys: pytest.CaptureFixture[str], tmp_path
 ) -> None:  # type: ignore[no-untyped-def]

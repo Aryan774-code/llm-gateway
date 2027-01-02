@@ -85,6 +85,12 @@ Either it was a cache hit (`X-Cache: HIT`; send `X-Gateway-Cache: bypass`), or a
 between is buffering. The gateway sends `X-Accel-Buffering: no` and `Cache-Control:
 no-cache`; check the proxy's own buffering setting.
 
+**A stream is cut off while the model is thinking**
+Something between the gateway and the client closes connections that are silent. The
+gateway sends a `ping` event every 15 seconds once the reply has started (from 0.4.5 on),
+so a limit of 30 seconds is enough there. Before the first event it cannot send anything;
+if the connection is cut then, raise the limit of the proxy or the client.
+
 **`413 Request body is larger than ... bytes`**
 Raise `GATEWAY_MAX_BODY_BYTES`. For a body of more than 32 MiB, or one that takes more than
 15 seconds to send, the client may report a connection error instead of the `413`; the
@@ -103,7 +109,8 @@ The interactive documentation is off by default. Set `GATEWAY_DOCS=1`.
 **The same prompt is not served from the cache**
 Entries live for `GATEWAY_CACHE_TTL_SECONDS` (60 by default) and are per client unless
 `GATEWAY_CACHE_SCOPE=shared`. A different `max_tokens` or `model` is a different request,
-and truncated answers (`finish_reason: "max_tokens"`) are never cached.
+and truncated answers (`finish_reason: "max_tokens"`) are never cached. Nor are answers
+with a `container`, which come from the code execution tool.
 
 **`500 Internal server error`**
 Look for the response's `request_id` in the gateway's log; the `request.unhandled_error`

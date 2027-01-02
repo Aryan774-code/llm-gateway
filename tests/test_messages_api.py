@@ -19,7 +19,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from llm_gateway.logging_setup import LOGGER_NAME, JsonFormatter
-from llm_gateway.messages_api import StreamAccumulator, encode_event, replay_events
+from llm_gateway.messages_api import (
+    StreamAccumulator,
+    encode_event,
+    message_body,
+    passthrough_params,
+    replay_events,
+)
 from llm_gateway.providers import (
     MockProvider,
     ProviderError,
@@ -283,6 +289,8 @@ def test_invalid_bodies_are_400_invalid_request(
         b"[]",
         b"not json",
         b'{"model":"mock-1","max_tokens":5,"temperature":NaN,"messages":[{"role":"user","content":"x"}]}',
+        b'{"model":"mock-1","max_tokens":5,"temperature":1e999,"messages":[{"role":"user","content":"x"}]}',
+        b'{"model":"mock-1","max_tokens":5,"metadata":{"a":[-1E400]},"messages":[{"role":"user","content":"x"}]}',
         b'{"model":"mock-1","max_tokens":5,"messages":[{"role":"user","content":"\\ud800"}]}',
     ],
 )
@@ -292,6 +300,11 @@ def test_unusable_json_is_400_never_500(http: TestClient, raw: bytes) -> None:
     assert response.json()["error"]["type"] == "invalid_request_error"
     # Where and why, never what was sent.
     assert len(response.content) < 600
+
+
+def test_ordinary_numbers_are_passed_on_as_they_are() -> None:
+    raw = b'{"model":"m","max_tokens":5,"temperature":0.5,"a":1e3,"b":1e-999,"c":12345678901234567890}'
+    assert passthrough_params(raw) == {"temperature": 0.5, "a": 1000.0, "b": 0.0, "c": 12345678901234567890}
 
 
 def test_an_unknown_cache_header_value_is_refused(http: TestClient) -> None:
@@ -363,9 +376,16 @@ def test_too_large_a_body_is_413_in_the_messages_shape(make_app: Callable[..., F
         )
         assert response.status_code == 413
         assert response.json()["error"]["type"] == "request_too_large"
+        assert response.json()["request_id"] == response.headers["request-id"]
+        chunked = http.post(  # no declared length: refused while it is being read
+            "/v1/messages",
+            content=iter([b"x" * 150, b"x" * 150]),
+            headers={"x-api-key": "alice-secret", "X-Request-ID": "mine-1"},
+        )
+        assert chunked.status_code == 413 and chunked.json()["request_id"] == "mine-1"
         # The other endpoint keeps its own shape.
         chat = http.post("/v1/chat", content=b"x" * 500, headers={"x-api-key": "alice-secret"})
-        assert chat.status_code == 413 and "detail" in chat.json()
+        assert chat.status_code == 413 and set(chat.json()) == {"detail"}
 
 
 class FailingProvider(MockProvider):
@@ -1034,6 +1054,57 @@ def test_a_replayed_stream_collects_back_into_the_same_result(result: ProviderRe
     )
 
 
+STOP_DETAILS = {"type": "refusal", "category": "cyber", "explanation": "No."}
+CONTAINER = {"id": "container_1", "expires_at": "2027-01-02T10:00:00Z"}
+EXTRA = {
+    "stop_details": STOP_DETAILS,
+    "container": CONTAINER,
+    "context_management": {"applied_edits": []},
+    "something_new": [1, 2],
+    "diagnostics": None,
+}
+
+
+def test_other_fields_of_a_message_are_kept_but_never_one_of_the_gateways_own() -> None:
+    own = {"id": "msg_upstream", "usage": {"input_tokens": 9}, "role": "user", "content": "x"}
+    result = ProviderResult("Hi.", "m", "end_turn", 5, 2, extra={**EXTRA, **own})
+    body = message_body(result, "abc")
+    assert {name: body[name] for name in EXTRA} == EXTRA
+    assert (body["id"], body["role"]) == ("msg_abc", "assistant")
+    assert body["usage"] == {"input_tokens": 5, "output_tokens": 2}
+    assert body["content"] == [{"type": "text", "text": "Hi."}]
+
+
+def test_other_fields_are_replayed_where_a_live_stream_has_them() -> None:
+    result = ProviderResult("Hi.", "m", "refusal", 5, 2, extra={**EXTRA, "id": "msg_upstream"})
+    events = list(replay_events(result, "abc"))
+    message = events[0]["message"]
+    assert message["id"] == "msg_abc"
+    assert (message["something_new"], message["diagnostics"]) == ([1, 2], None)
+    assert not {"stop_details", "container", "context_management"} & set(message)
+    assert events[-2]["delta"] == {
+        "stop_reason": "refusal",
+        "stop_sequence": None,
+        "stop_details": STOP_DETAILS,
+        "container": CONTAINER,
+    }
+    assert events[-2]["context_management"] == {"applied_edits": []}
+    collected = _collect(events)
+    assert collected.replayable and collected.result().extra == EXTRA
+
+
+def test_a_message_without_other_fields_is_replayed_as_before() -> None:
+    events = list(replay_events(ProviderResult("Hi.", "m", "end_turn", 5, 2), "abc"))
+    assert set(events[0]["message"]) == {
+        "id", "type", "role", "model", "content", "stop_reason", "stop_sequence", "usage"
+    }  # fmt: skip
+    assert events[-2] == {
+        "type": "message_delta",
+        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+        "usage": {"output_tokens": 2},
+    }
+
+
 def test_events_are_encoded_as_ascii_server_sent_events() -> None:
     encoded = encode_event(_text("caf\u00e9 \u2603\nnext"))
     assert encoded.endswith(b"\n\n") and encoded.count(b"\n") == 3
@@ -1051,11 +1122,12 @@ def test_events_are_encoded_as_ascii_server_sent_events() -> None:
         {"type": "content_block_delta", "index": 7, "delta": {"type": "text_delta", "text": "x"}},
         {"type": "content_block_delta", "index": 0, "delta": "text"},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": 5}},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "container": {"id": "c"}}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "something_new": {"id": "c"}}},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "something_new": [1]},
         {"type": "something_new"},
     ],
     ids=["index", "no-block", "unknown-block", "delta-not-object", "text-not-string",
-         "extra-delta-field", "unknown-event"],
+         "unknown-delta-field", "unknown-field-beside-delta", "unknown-event"],
 )
 def test_an_event_the_accumulator_cannot_fold_makes_the_reply_uncacheable(
     event: dict[str, Any],

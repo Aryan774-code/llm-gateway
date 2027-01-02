@@ -102,7 +102,7 @@ The gateway reads `model`, `max_tokens`, `messages`, `system` and `stream` from 
 | **Passed to the Anthropic provider unchanged** | Every other body field: `tools`, `tool_choice`, `thinking`, `output_config`, `metadata`, `stop_sequences`, content blocks of any type (images, documents, `tool_result`, `cache_control` markers), mid-conversation `system` messages. The gateway does not check them; the upstream does, and its `400` comes back as a `400`. They are sent as body fields and as nothing else: a field named `extra_body`, `extra_headers`, `extra_query` or `timeout` is not read as an option of the gateway's SDK call, so it cannot change the model, the token cap, the headers or the URL of the upstream request. |
 | **Refused** | `fallbacks`, with a `400`. It names other models to answer the request; only `GATEWAY_REFUSAL_FALLBACK` sets it. |
 | **Not checked** | A model named anywhere but in the body's top-level `model`, such as a tool definition that carries a `model` of its own. Allow-lists cover the top-level `model` only. |
-| **Returned unchanged** | The answer's content blocks (`thinking`, `text`, `tool_use` and any other type), `stop_reason`, `stop_sequence` and the upstream's `usage` object. In a stream, every event as the upstream sent it. |
+| **Returned unchanged** | The answer's content blocks (`thinking`, `text`, `tool_use` and any other type), `stop_reason`, `stop_sequence`, the upstream's `usage` object and every other field of the message, such as `stop_details` and `container`. In a stream, every event as the upstream sent it, except `ping`: the gateway sends its own. |
 | **Replaced** | The message `id`: it is `msg_` plus the gateway's request ID. |
 | **Not passed on** | The caller's `anthropic-version` and `anthropic-beta` headers. The gateway's SDK sets its own version, so features that need a beta header are refused by the upstream. `client.beta.messages` requests reach the same endpoint and are treated as ordinary ones. |
 | **Not added** | `GATEWAY_EFFORT`. It applies to `POST /v1/chat` only; a Messages request says what it wants itself. `GATEWAY_REFUSAL_FALLBACK` does apply. |
@@ -116,7 +116,8 @@ The gateway reads `model`, `max_tokens`, `messages`, `system` and `stream` from 
 - **The response cache.** An identical request (same body, same client) inside
   `GATEWAY_CACHE_TTL_SECONDS` is answered from memory at no cost, with `X-Cache: HIT`.
   Only complete answers (`end_turn`, `stop_sequence`) are stored, so replies that call a
-  tool never are. Send the header `X-Gateway-Cache: bypass` to skip it for one request
+  tool never are. An answer with a `container` is not stored either: it names a sandbox
+  with the files of one conversation, which the upstream deletes after a while. Send the header `X-Gateway-Cache: bypass` to skip it for one request
   (`extra_headers={"X-Gateway-Cache": "bypass"}` in the SDK), or set
   `GATEWAY_CACHE_TTL_SECONDS=0` to turn it off.
 - **Errors in the Messages shape**, so the SDK raises its usual exception classes:
@@ -134,6 +135,13 @@ events while it is written. These are the rules:
   next one is refused with `429`. A client with a budget may have 40 unfinished streams at
   a time. Further ones wait for one of them to end, and the budget is checked after the
   wait. Clients without a budget, and cache hits, never wait.
+- **Silence.** When nothing has been sent for 15 seconds, because the model is thinking
+  or a tool runs at the upstream, the gateway sends a `ping` event, so that proxies and
+  clients with an idle limit of 30 or 60 seconds do not give up. The SDK skips such events.
+  Before the first event nothing can be sent, because the status of the answer is not
+  known yet. That wait is usually short, but it can be long when the upstream is slow to
+  accept the call, when a client with a budget waits for its turn, and with a provider
+  that cannot stream. A client or a proxy needs a limit that is longer than that.
 - **Hanging up.** When the client disconnects, before the first event or later, the gateway
   cancels the upstream call and still records a usage row for what had been used. "Used"
   is what the upstream had reported by then: before the first event that is nothing, and

@@ -8,6 +8,7 @@ print JSON for other programs, and so can the server once it is listening.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import signal
@@ -281,8 +282,25 @@ def _signals(names: Sequence[str]) -> list[int]:
     return [int(getattr(signal, name)) for name in names]
 
 
+def _prepare_output() -> None:
+    """Make sure that any client name can be printed.
+
+    A console shows what it can. On Windows a file or a pipe gets the code page
+    of the system by default, which lacks most characters, so it gets UTF-8
+    unless ``PYTHONIOENCODING`` asks for something else.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if os.name == "nt" and not stream.isatty() and not os.environ.get("PYTHONIOENCODING"):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="replace")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run a command, or start the server with the application factory."""
+    _prepare_output()
     args = build_parser().parse_args(argv)
     if args.command == "check":
         raise SystemExit(_check(args))

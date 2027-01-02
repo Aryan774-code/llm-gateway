@@ -127,7 +127,8 @@ class BodyLimitMiddleware:
         message = f"Request body is larger than {self.max_bytes} bytes"
         content: dict[str, object] = {"detail": message}
         if scope.get("path") == MESSAGES_PATH:
-            content = error_body(413, message)
+            # Set by ``request_context_middleware``, which runs around this one.
+            content = error_body(413, message, scope.get("state", {}).get("request_id"))
         response = JSONResponse(
             status_code=413, content=content, headers={"Connection": "close"}
         )

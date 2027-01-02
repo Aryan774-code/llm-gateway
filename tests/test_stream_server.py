@@ -345,6 +345,113 @@ def test_every_way_a_stream_ends_gives_its_place_back(
         assert provider.running == 0 and provider.most == 1
 
 
+# --- silence in the middle of a stream -----------------------------------------
+
+
+PING = b'event: ping\ndata: {"type":"ping"}\n\n'
+
+
+def _read_until(connection: socket.socket, text: bytes, count: int = 1) -> bytes:
+    received = b""
+    while received.count(text) < count:
+        chunk = connection.recv(65536)
+        assert chunk, f"the stream ended before {count} of {text!r} arrived: {received!r}"
+        received += chunk
+    return received
+
+
+def test_a_silent_stream_gets_pings_and_is_otherwise_as_always(
+    make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = HeldProvider()
+    app = make_app(provider=provider)
+    request = _stream_request().replace(b"X-Gateway-Cache: bypass\r\n", b"")
+    with serving(app) as port:
+        monkeypatch.setattr(app_module, "_PING_SECONDS", 0.01)
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as connection:
+            connection.sendall(request)
+            silent = _read_until(connection, PING, 3)
+            # Only the start has been sent; nothing but pings came after it.
+            assert silent.index(b"event: message_start") < silent.index(PING)
+            assert b"content_block" not in silent
+            # The wait for the next event was not cancelled by any of them.
+            assert provider.running == 1
+            monkeypatch.setattr(app_module, "_PING_SECONDS", 3600)
+            provider.let_go.set()
+            rest = _read_until(connection, b"event: message_stop")
+        assert provider.started == 1
+        names = [line for line in (silent + rest).split(b"\n") if line.startswith(b"event: ")]
+        assert [name[7:] for name in names if name != b"event: ping"][:2] == [
+            b"message_start", b"content_block_start"
+        ]  # fmt: skip
+        usage = _usage(port)
+        assert (usage["requests"], usage["input_tokens"], usage["output_tokens"]) == (1, 200, 203)
+        # A ping is no part of the reply, which was stored and is replayed without one.
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as connection:
+            connection.sendall(request)
+            replayed = _read_until(connection, b"event: message_stop")
+        assert b"x-cache: HIT" in replayed and PING not in replayed
+        assert provider.started == 1
+
+
+def test_a_stream_that_keeps_talking_gets_no_ping(make_app: Callable[..., FastAPI]) -> None:
+    provider = HeldProvider()
+    provider.let_go.set()
+    with serving(make_app(provider=provider)) as port:
+        assert PING not in _read_all(_open_stream(port))
+
+
+def test_hanging_up_between_pings_ends_the_stream_as_always(
+    make_app: Callable[..., FastAPI], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app_module, "_PING_SECONDS", 0.01)
+    monkeypatch.setattr(app_module, "_STREAMS_PER_BUDGET", 1)
+    provider = HeldProvider()
+    app = make_app(provider=provider, key_monthly_tokens={"alice": 1_000_000})
+    with serving(app) as port:
+        for turn in (1, 2):  # there is one place: the second stream shows that it is given back
+            connection = _open_stream(port)
+            _read_until(connection, PING, 2)
+            connection.close()
+            _wait_for(lambda: provider.running == 0, "the upstream call was not cancelled")
+            _wait_for(lambda: _usage(port)["requests"] == turn, "the stream was not billed once")  # noqa: B023
+        assert _usage(port)["input_tokens"] == 400 and _usage(port)["output_tokens"] == 0
+        assert _count(app, 'gateway_streams_total{outcome="client_disconnected"} 2')
+
+
+@pytest.mark.parametrize("last", [b"event: message_stop\ndata: {}\n\n", b"event: error\ndata: {}\n\n"])
+def test_nothing_is_sent_after_the_last_event(last: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_module, "_PING_SECONDS", 0)
+    sent: list[Any] = []
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    async def scenario() -> None:
+        sender = app_module._PingingSender(send)
+        await sender.send({"type": "http.response.start", "status": 200, "headers": []})
+        await sender.send({"type": "http.response.body", "body": last, "more_body": True})
+        await asyncio.wait_for(sender.ping_while_silent(), 10)  # returns by itself
+
+    asyncio.run(scenario())
+    assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
+
+
+def test_a_ping_that_cannot_be_sent_is_no_error_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app_module, "_PING_SECONDS", 0)
+
+    async def send(message: Any) -> None:
+        if message.get("body") == PING:
+            raise OSError("the client has gone")
+
+    async def scenario() -> None:
+        sender = app_module._PingingSender(send)
+        await sender.send({"type": "http.response.start", "status": 200, "headers": []})
+        await asyncio.wait_for(sender.ping_while_silent(), 10)
+
+    asyncio.run(scenario())
+
+
 class SilentProvider(MockProvider):
     """Never sends an event, and notes when its stream is closed.
 
