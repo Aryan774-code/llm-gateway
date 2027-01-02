@@ -23,8 +23,8 @@ REQUEST_ID_HEADER = "X-Request-ID"
 MESSAGES_PATH = "/v1/messages"
 _SAFE_REQUEST_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
-#: How much of a refused body is still read, and for how long, so that the
-#: client gets to see the ``413``.
+#: How much of the body of a refused request is still read, and for how long, so
+#: that the client gets to see the answer.
 DISCARD_MAX_BYTES = 32 * 1024 * 1024
 DISCARD_MAX_SECONDS = 15.0
 
@@ -92,7 +92,7 @@ class _BodyTooLarge(Exception):
 
 
 class BodyLimitMiddleware:
-    """Refuse request bodies larger than ``max_bytes`` with ``413``.
+    """Refuse request bodies larger than ``max_bytes`` with ``413``, and read refused bodies.
 
     A declared ``Content-Length`` over the limit is refused before any of the
     body is read. A body with no declared length (chunked) is counted as it
@@ -102,7 +102,9 @@ class BodyLimitMiddleware:
     The answer is sent at once. What the client is still sending is then read
     and thrown away, up to ``DISCARD_MAX_BYTES`` and ``DISCARD_MAX_SECONDS``:
     closing a connection with unread data on it resets it, and most clients
-    would report that instead of the ``413``.
+    would report that instead of the ``413``. The same is done for every other
+    answer with a status of 300 or more, such as a ``401``, that the
+    application gives before it has read the body.
     """
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:
@@ -154,32 +156,49 @@ class BodyLimitMiddleware:
             await self.app(scope, receive, send)
             return
         headers = scope.get("headers", ())
+        # A client that asks first (curl does) sends nothing after a refusal.
+        asks = any(name == b"expect" for name, _ in headers)
+        announced = False
         for name, value in headers:
-            if name == b"content-length":
+            if name == b"transfer-encoding":
+                announced = True
+            elif name == b"content-length":
                 declared = value.decode("latin-1").strip()
                 if declared.isascii() and declared.isdigit() and self._over_limit(declared):
-                    # A client that asks first (curl does) sends nothing after a refusal.
-                    asks = any(n == b"expect" for n, _ in headers)
                     await self._refuse(scope, receive, send, unread=not asks)
                     return
+                announced = announced or bool(declared.strip("0"))
         received = 0
-        more_body = True
-        started = False
+        # Whether the client is, or may be, sending a body that nobody has read yet.
+        more_body = announced and not asks
+        started = refused = False
 
         async def limited_receive() -> Message:
             nonlocal received, more_body
             message = await receive()
+            more_body = message["type"] == "http.request" and message.get("more_body", False)
             if message["type"] == "http.request":
-                more_body = message.get("more_body", False)
                 received += len(message.get("body", b""))
                 if received > self.max_bytes:
                     raise _BodyTooLarge
             return message
 
         async def tracking_send(message: Message) -> None:
-            nonlocal started
+            nonlocal started, refused
             if message["type"] == "http.response.start":
                 started = True
+                refused = message["status"] >= 300
+            elif (
+                message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+                and refused
+                and more_body
+            ):
+                # As in ``_refuse``: the client has its answer, which is ended
+                # once the rest of the body has been read.
+                await send({**message, "more_body": True})
+                await self._discard(receive)
+                message = {"type": "http.response.body", "body": b"", "more_body": False}
             await send(message)
 
         try:

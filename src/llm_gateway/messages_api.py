@@ -18,6 +18,8 @@ from .providers.base import ProviderMessage, ProviderResult, StreamEvent
 
 #: Fields of the body the gateway reads itself; everything else is passed on.
 _OWN_FIELDS = frozenset({"model", "max_tokens", "stream"})
+#: Content blocks whose ``input`` is streamed as ``input_json_delta`` events.
+_TOOL_INPUT_BLOCKS = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
 _CACHE_TOKEN_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
 
 #: ``error.type`` for each status the gateway answers with.
@@ -202,7 +204,7 @@ def replay_events(result: ProviderResult, request_id: str) -> Iterator[StreamEve
             if block["text"]:
                 deltas.append({"type": "text_delta", "text": block["text"]})
             deltas.extend({"type": "citations_delta", "citation": one} for one in citations)
-        elif kind == "tool_use" and isinstance(block.get("input"), dict):
+        elif kind in _TOOL_INPUT_BLOCKS and isinstance(block.get("input"), dict):
             start = {**block, "input": {}}
             deltas.append({"type": "input_json_delta", "partial_json": json.dumps(block["input"])})
         elif kind == "thinking" and set(block) <= {"type", "thinking", "signature"}:

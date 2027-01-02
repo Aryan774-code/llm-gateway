@@ -209,6 +209,13 @@ class _LiveResponse(StreamingResponse):
                 self._on_end()
 
 
+async def _cancel_when_gone(request: Request, scope: anyio.CancelScope) -> None:
+    """Cancel ``scope`` once the caller has hung up. The body must have been read."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+    scope.cancel()
+
+
 async def _place_or_gone(places: Places, request: Request, client: str) -> bool:
     """Take a place for ``client``, waiting if need be; false if the caller hung up first."""
     if places.take(client):
@@ -216,13 +223,7 @@ async def _place_or_gone(places: Places, request: Request, client: str) -> bool:
     taken = False
     try:
         async with anyio.create_task_group() as group:
-
-            async def watch() -> None:
-                while (await request.receive())["type"] != "http.disconnect":
-                    pass
-                group.cancel_scope.cancel()
-
-            group.start_soon(watch)
+            group.start_soon(_cancel_when_gone, request, group.cancel_scope)
             await places.wait(client)
             taken = True
             group.cancel_scope.cancel()
@@ -231,6 +232,28 @@ async def _place_or_gone(places: Places, request: Request, client: str) -> bool:
             places.release(client)
         raise
     return taken
+
+
+async def _first_or_gone(
+    events: AsyncIterator[StreamEvent], request: Request
+) -> StreamEvent | None:
+    """Wait for the first event of a stream; ``None`` if the caller hung up first.
+
+    An event that arrives at the same moment as the hang-up is returned: it
+    carries the tokens the caller is billed for.
+    """
+    first: StreamEvent | None = None
+    failure: Exception | None = None
+    async with anyio.create_task_group() as group:
+        group.start_soon(_cancel_when_gone, request, group.cancel_scope)
+        try:
+            first = await anext(events)
+        except Exception as exc:  # noqa: BLE001 - raised below, where no task group wraps it
+            failure = exc
+        group.cancel_scope.cancel()
+    if failure is not None:
+        raise failure
+    return first
 
 
 def _parse_since(raw: str) -> datetime:
@@ -673,6 +696,18 @@ def create_app(
             headers={**headers, **_SSE_HEADERS, "X-Cache": "HIT" if cached else "MISS"},
         )
 
+    async def close_upstream(events: AsyncIterator[StreamEvent]) -> None:
+        """End a provider's stream, and with it the upstream call."""
+        # Shielded: when the client has gone the request is being cancelled,
+        # and the upstream call still has to be closed.
+        with anyio.CancelScope(shield=True):
+            close = getattr(events, "aclose", None)
+            if close is not None:
+                try:
+                    await close()
+                except Exception:
+                    logger.exception("stream.close_failed")
+
     async def live_stream(
         events: AsyncIterator[StreamEvent],
         first: StreamEvent,
@@ -726,15 +761,7 @@ def create_app(
             logger.exception("request.unhandled_error")
             yield encode_event(error_event(500, "Internal server error"))
         finally:
-            # Shielded: when the client has gone the request is being cancelled,
-            # and the upstream call still has to be closed.
-            with anyio.CancelScope(shield=True):
-                close = getattr(events, "aclose", None)
-                if close is not None:
-                    try:
-                        await close()
-                    except Exception:
-                        logger.exception("stream.close_failed")
+            await close_upstream(events)
             result = collected.result()
             if not recorded and collected.started:
                 try:
@@ -799,13 +826,21 @@ def create_app(
             try:
                 # Fetched before the response starts, so that an upstream that
                 # refuses the call outright is an HTTP error, not a broken stream.
-                first = await anext(events)
+                first = await _first_or_gone(events, request)
             except ProviderError as exc:
                 raise provider_failure(client, exc) from exc
             except StopAsyncIteration:
                 raise provider_failure(
                     client, ProviderError("The upstream provider sent an empty stream.")
                 ) from None
+            except BaseException:
+                await close_upstream(events)
+                raise
+            if first is None:
+                await close_upstream(events)
+                metrics.streams.inc("client_disconnected")
+                leave()
+                return Response(status_code=_CLIENT_CLOSED_REQUEST)
             return _LiveResponse(
                 live_stream(events, first, admitted, request_id, client, use_cache),
                 on_end=leave,
