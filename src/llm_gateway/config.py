@@ -144,6 +144,15 @@ def parse_prices(raw: str) -> dict[str, tuple[float, float]]:
     return prices
 
 
+def _as_ipv4(network: IPv4Network | IPv6Network) -> IPv4Network | IPv6Network:
+    """Write ``::ffff:10.0.0.0/120`` as ``10.0.0.0/24``, which is how addresses are compared."""
+    if isinstance(network, IPv6Network) and network.prefixlen >= 96:
+        mapped = network.network_address.ipv4_mapped
+        if mapped is not None:
+            return IPv4Network((mapped, network.prefixlen - 96))
+    return network
+
+
 def parse_trusted_proxies(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
     """Parse ``GATEWAY_TRUSTED_PROXIES``: comma-separated addresses or CIDR networks.
 
@@ -156,7 +165,7 @@ def parse_trusted_proxies(raw: str) -> tuple[IPv4Network | IPv6Network, ...]:
         if not item:
             continue
         try:
-            networks.append(ip_network(item))
+            networks.append(_as_ipv4(ip_network(item)))
         except ValueError:
             raise ConfigError(
                 "GATEWAY_TRUSTED_PROXIES entries must be IP addresses or networks such as"
