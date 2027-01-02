@@ -89,6 +89,7 @@ class Upstream:
 
     def __init__(self) -> None:
         self.mode = "ok"
+        self.extra: dict[str, Any] = {}  # more fields of the message
         self.requests: list[dict[str, Any]] = []
         self.app = Starlette(routes=[Route("/v1/messages", self.messages, methods=["POST"])])
 
@@ -119,9 +120,11 @@ class Upstream:
                     "stop_reason": "end_turn",
                     "stop_sequence": None,
                     "usage": USAGE,
+                    **self.extra,
                 }
             )
         events = _stream_events(body["model"])
+        events[-2]["delta"].update({k: v for k, v in self.extra.items() if k != "id"})
         if self.mode == "error_mid_stream":
             events = [
                 *events[:8],
@@ -344,6 +347,46 @@ def test_a_stream_is_relayed_event_for_event(gateway: TestClient, upstream: Upst
     assert message.content[1].text == "Hello from the stub."
     usage = gateway.get("/v1/usage", headers={"x-api-key": "alice-secret"}).json()
     assert (usage["requests"], usage["input_tokens"], usage["output_tokens"]) == (2, 250, 14)
+
+
+STOP_DETAILS = {"type": "refusal", "category": "cyber", "explanation": "No."}
+CONTAINER = {"id": "container_1", "expires_at": "2027-01-02T10:00:00Z"}
+
+
+@pytest.mark.parametrize("first_is_stream", [False, True])
+def test_other_fields_of_the_message_reach_the_caller_also_from_the_cache(
+    gateway: TestClient, upstream: Upstream, first_is_stream: bool
+) -> None:
+    upstream.extra = {"stop_details": STOP_DETAILS, "container": None, "id": "msg_upstream_2"}
+
+    def ask(stream: bool) -> Any:
+        if not stream:
+            return sdk(gateway).messages.create(model="claude-sonnet-5-6", max_tokens=50, messages=HELLO)
+        with sdk(gateway).messages.stream(
+            model="claude-sonnet-5-6", max_tokens=50, messages=HELLO
+        ) as events:
+            return events.get_final_message()
+
+    for stream in (first_is_stream, not first_is_stream, first_is_stream):
+        message = ask(stream)
+        assert message.stop_details is not None, f"lost with stream={stream}"
+        assert message.stop_details.to_dict() == STOP_DETAILS
+        assert message.container is None
+        assert message.id.startswith("msg_") and message.id != "msg_upstream_2"
+    assert len(upstream.requests) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_answer_with_a_container_keeps_it_and_is_not_cached(
+    gateway: TestClient, upstream: Upstream, stream: bool
+) -> None:
+    upstream.extra = {"container": CONTAINER}
+    body = {"model": "claude-sonnet-5-6", "max_tokens": 50, "stream": stream, "messages": HELLO}
+    for turn in (1, 2):
+        response = gateway.post("/v1/messages", json=body, headers={"x-api-key": "alice-secret"})
+        assert response.headers["x-cache"] == "MISS"
+        assert json.dumps(CONTAINER, separators=(",", ":")) in response.text
+        assert len(upstream.requests) == turn
 
 
 def test_an_error_event_from_the_upstream_reaches_the_caller_without_its_text(
