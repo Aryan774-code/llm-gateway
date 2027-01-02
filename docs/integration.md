@@ -10,7 +10,7 @@ changes meaning; new fields can appear without it changing, so ignore fields you
 know. `POST /v1/messages` follows the Anthropic Messages wire format instead and carries
 no `schema_version`.
 
-Each example below was captured from a real run of 0.4.4 with the mock provider, and
+Each example below was captured from a real run of 0.4.5 with the mock provider, and
 `tests/test_integration_doc.py` checks the real output against it on every test run.
 
 ## Starting and stopping
@@ -113,7 +113,7 @@ start-up, it creates the usage database file if it does not exist. Put `--host` 
 
 <!-- example: check -->
 ```json
-{"schema_version": 1, "ok": true, "version": "0.4.4", "provider": "mock", "model": "mock-1", "models": ["claude-opus-5-6", "mock-1"], "host": "127.0.0.1", "port": 8765, "clients": ["demo"], "database": "cap.db", "endpoints": ["/healthz", "/metrics", "/v1/chat", "/v1/messages", "/v1/usage"]}
+{"schema_version": 1, "ok": true, "version": "0.4.5", "provider": "mock", "model": "mock-1", "models": ["claude-opus-5-6", "mock-1"], "host": "127.0.0.1", "port": 8765, "clients": ["demo"], "database": "cap.db", "endpoints": ["/healthz", "/metrics", "/v1/chat", "/v1/messages", "/v1/usage"]}
 ```
 
 | Field | Meaning |
@@ -172,7 +172,7 @@ No key. Use it to wait for the server.
 
 <!-- example: healthz -->
 ```json
-{"status":"ok","provider":"mock","version":"0.4.4","schema_version":1}
+{"status":"ok","provider":"mock","version":"0.4.5","schema_version":1}
 ```
 
 ### `POST /v1/chat`
@@ -216,7 +216,8 @@ remaining burst.
 With `"stream": true` the answer is `text/event-stream`. The events come in the order the
 Messages API documents: `message_start`, then for each content block
 `content_block_start`, any number of `content_block_delta` and `content_block_stop`, then
-`message_delta` and `message_stop`. `ping` events may appear anywhere. The mock provider
+`message_delta` and `message_stop`. `ping` events may appear anywhere; the gateway sends
+one after 15 seconds of silence. The mock provider
 sends one `content_block_delta` per word:
 
 <!-- example: stream -->
@@ -278,6 +279,9 @@ response headers:
 | `500`, `502` | `api_error` | A fault in the gateway, or an upstream failure. |
 | `503` | `overloaded_error` | The upstream is unreachable or overloaded. |
 | `504` | `timeout_error` | The upstream did not answer in time. |
+
+A number that is too large for a computer, such as `1e999`, makes a body unusable too, as
+`NaN` does.
 
 Every other endpoint answers errors as `{"detail": ...}`: a string, or for `422` a list of
 `{"type","loc","msg"}` objects.
