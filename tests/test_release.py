@@ -47,10 +47,10 @@ def test_version_matches_the_package(notes: ModuleType) -> None:
 def test_notes_are_the_current_changelog_section() -> None:
     result = run()
     assert result.returncode == 0
-    assert "**Streams could overshoot a budget without limit.**" in result.stdout
+    assert "**A stream whose client hung up before the first event kept running.**" in result.stdout
     assert not result.stdout.startswith("## ")
     # Nothing from the previous release leaks in.
-    assert "## 0.4.2" not in result.stdout and "`extra_body`" not in result.stdout
+    assert "## 0.4.3" not in result.stdout and "overshoot" not in result.stdout
 
 
 def test_section_extraction(notes: ModuleType) -> None:
