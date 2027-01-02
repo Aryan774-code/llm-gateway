@@ -88,7 +88,7 @@ Download the wheel (`llm_gateway-<version>-py3-none-any.whl`) from the
 file itself:
 
 ```bash
-pip install ./llm_gateway-0.4.3-py3-none-any.whl   # inside a virtual environment
+pip install ./llm_gateway-0.4.4-py3-none-any.whl   # inside a virtual environment
 ```
 
 A release contains the gateway only; tests, `scripts/loadtest.py` and docs are in the repository.
@@ -107,7 +107,7 @@ captured from a real run; the `date`, `server` and `content-length` headers are 
 
 ```
 $ curl -s http://127.0.0.1:8765/healthz
-{"status":"ok","provider":"mock","version":"0.4.3","schema_version":1}
+{"status":"ok","provider":"mock","version":"0.4.4","schema_version":1}
 ```
 
 A chat request:
@@ -301,7 +301,7 @@ builds the release files and publishes them on the Releases page.
 - **One cache size limit for all clients.** A busy client can evict the entries of others.
 - **A wrong `GATEWAY_TRUSTED_PROXIES`** lets callers choose their own source address.
 - **The body limit is checked before the key**, so anyone can make the gateway hold up to
-  `GATEWAY_MAX_BODY_BYTES` of a body, or read and throw away 32 MiB of a larger one.
+  `GATEWAY_MAX_BODY_BYTES` of a body, or read and throw away 32 MiB of a refused one.
 - **Metrics reset on restart** and were not checked with a real Prometheus server.
   Cache hits still spend a rate-limit token, and `/v1/usage` is not rate limited.
 - **Keys are static.** No rotation, expiry or admin API; secrets are held in memory.

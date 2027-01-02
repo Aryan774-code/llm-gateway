@@ -293,9 +293,9 @@ The steps are those of `POST /v1/chat` with these differences:
   one. Nothing is sent to it meanwhile.
 
 With `"stream": true`: the reply is billed from its final usage event when `message_stop`
-arrives; a client that hangs up cancels the upstream call and is billed what the upstream
-had reported; a failure after the first event ends the stream with an `error` event under
-status `200`; only complete, fully understood streams are cached; a cache hit is replayed
+arrives; a client that hangs up, also before the first event, cancels the upstream call and
+is billed what the upstream had reported; a failure after the first event ends the stream
+with an `error` event under status `200`; only complete, fully understood streams are cached; a cache hit is replayed
 as a whole event stream. The [base URL page](claude-base-url.md#streaming) has the detail.
 
 ### `GET /v1/usage`
@@ -323,7 +323,7 @@ On `/v1/messages` the body is the Messages error shape and `error.type` follows 
 | `401` | Missing or wrong key (or metrics token). |
 | `403` | Model not offered, or not on the key's allow-list. |
 | `404` | Unknown path; also `/docs` while `GATEWAY_DOCS` is off. |
-| `413` | Body over `GATEWAY_MAX_BODY_BYTES`, or the upstream called it too large. The connection is closed after the rest of the body was thrown away (at most 32 MiB or 15 seconds of it). |
+| `413` | Body over `GATEWAY_MAX_BODY_BYTES`, or the upstream called it too large. The connection is closed after the rest of the body was thrown away (at most 32 MiB or 15 seconds of it). The rest of the body is thrown away in the same way after any other refusal that comes before the body was read, such as a `401`, `404` or `429`. |
 | `422` | Invalid `/v1/chat` body or `since`. Each error has `type`, `loc` and `msg`, never the input. |
 | `429` | One of four things, told apart by `detail`: `Rate limit exceeded`, `Monthly token budget exceeded`, `Too many failed authentication attempts`, or `Upstream provider rate limit reached.` |
 | `500` | A fault in the gateway, such as a usage row that could not be written. The body carries the request ID. |
@@ -344,8 +344,8 @@ On `/v1/messages` the body is the Messages error shape and `error.type` follows 
 | `401`, `403`, `404` (the gateway's own key or model name) | `502` |
 | Anything else | `502` |
 
-The access log and the metrics also show `499` for a caller that hung up while its stream
-waited for its turn; nobody receives it.
+The access log and the metrics also show `499` for a caller that hung up before its stream
+began, while it waited for its turn or for the first event; nobody receives it.
 
 The message never includes the upstream's response body. An `error` event inside an
 upstream stream is mapped by its type the same way (`overloaded_error` as `503`,

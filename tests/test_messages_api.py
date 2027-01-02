@@ -777,6 +777,64 @@ def test_thinking_and_tool_blocks_pass_through_and_replay(
         assert scripted.streams == 1
 
 
+@pytest.mark.parametrize("kind", ["tool_use", "server_tool_use", "mcp_tool_use"])
+def test_the_input_of_every_kind_of_tool_call_is_replayed_as_it_was_streamed(
+    make_app: Callable[..., FastAPI], kind: str
+) -> None:
+    extra = {"server_name": "files"} if kind == "mcp_tool_use" else {}
+    block = {"type": kind, "id": "srvtoolu_1", "name": "web_search", "input": {}, **extra}
+    script = [
+        _start(),
+        {"type": "content_block_start", "index": 0, "content_block": block},
+        *(
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": part},
+            }
+            for part in ('{"query": ', '"caf\\u00e9"}')
+        ),
+        {"type": "content_block_stop", "index": 0},
+        *TOOL_SCRIPT[-2:],
+    ]
+    scripted = ScriptedProvider(script)
+    with TestClient(make_app(provider=scripted), base_url=BASE_URL) as http:
+        for cache in ("MISS", "HIT"):
+            answer = raw_stream(http, {"messages": HELLO, "max_tokens": 50})
+            assert answer.headers["x-cache"] == cache
+            events = sse_events(answer.text)
+            start = next(e for e in events if e["type"] == "content_block_start")
+            assert start["content_block"] == block
+            written = [
+                e["delta"]["partial_json"] for e in events if e["type"] == "content_block_delta"
+            ]
+            assert json.loads("".join(written)) == {"query": "caf\u00e9"}
+        assert scripted.streams == 1
+
+
+def test_the_sdk_gets_the_same_input_deltas_from_a_cached_server_tool_call(
+    make_app: Callable[..., FastAPI],
+) -> None:
+    block = {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}
+    partial = {"type": "input_json_delta", "partial_json": '{"query": "weather"}'}
+    script = [
+        _start(),
+        {"type": "content_block_start", "index": 0, "content_block": block},
+        {"type": "content_block_delta", "index": 0, "delta": partial},
+        {"type": "content_block_stop", "index": 0},
+        *TOOL_SCRIPT[-2:],
+    ]
+    with TestClient(make_app(provider=ScriptedProvider(script)), base_url=BASE_URL) as http:
+        seen = []
+        for _ in range(2):
+            with sdk(http).messages.stream(
+                model="mock-1", max_tokens=50, messages=HELLO
+            ) as stream:
+                pieces = "".join(e.partial_json for e in stream if e.type == "input_json")
+                seen.append((pieces, stream.get_final_message().content[0].input))
+    assert seen == [('{"query": "weather"}', {"query": "weather"})] * 2
+
+
 def test_an_answer_with_citations_is_replayed_with_its_text_events(
     make_app: Callable[..., FastAPI],
 ) -> None:

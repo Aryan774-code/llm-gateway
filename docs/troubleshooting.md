@@ -88,7 +88,8 @@ no-cache`; check the proxy's own buffering setting.
 **`413 Request body is larger than ... bytes`**
 Raise `GATEWAY_MAX_BODY_BYTES`. For a body of more than 32 MiB, or one that takes more than
 15 seconds to send, the client may report a connection error instead of the `413`; the
-access log of the gateway shows the `413` in any case.
+access log of the gateway shows the `413` in any case. The same goes for a large body sent
+with a wrong key (`401`) or to a wrong path (`404`).
 
 **A stream takes long to start, and the client has a monthly budget**
 Such a client may have 40 unfinished streams. Further ones wait until one of them ends.

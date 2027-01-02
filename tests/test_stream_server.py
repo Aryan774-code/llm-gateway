@@ -275,8 +275,9 @@ def test_streams_of_a_client_with_a_budget_wait_and_then_see_what_was_spent(
 ) -> None:
     monkeypatch.setattr(app_module, "_STREAMS_PER_BUDGET", 2, raising=False)
     provider = HeldProvider()
-    # One stream costs about 400 tokens: two of them use the budget up.
-    app = make_app(provider=provider, key_monthly_tokens={"alice": 500})
+    # One stream costs 403 tokens and so uses the budget up. With a larger budget a
+    # third stream could rightly start between the ends of the first two.
+    app = make_app(provider=provider, key_monthly_tokens={"alice": 400})
     with serving(app) as port:
         alice = [_open_stream(port) for _ in range(6)]
         _wait_for(lambda: provider.running >= 2, "no stream was started")
@@ -344,7 +345,289 @@ def test_every_way_a_stream_ends_gives_its_place_back(
         assert provider.running == 0 and provider.most == 1
 
 
+class SilentProvider(MockProvider):
+    """Never sends an event, and notes when its stream is closed.
+
+    With ``generator=False`` the stream is a plain iterator, which is closed
+    only if the gateway calls its ``aclose``.
+    """
+
+    def __init__(self, generator: bool = True) -> None:
+        super().__init__()
+        self.generator = generator
+        self.started = 0
+        self.closed = 0
+
+    def stream(self, request: ProviderRequest) -> AsyncIterator[StreamEvent]:
+        return self._events() if self.generator else _SilentEvents(self)
+
+    async def _events(self) -> AsyncIterator[StreamEvent]:
+        self.started += 1
+        try:
+            await asyncio.sleep(60)
+            yield {"type": "ping"}
+        finally:
+            self.closed += 1
+
+
+class _SilentEvents:
+    def __init__(self, provider: SilentProvider) -> None:
+        self.provider = provider
+
+    def __aiter__(self) -> _SilentEvents:
+        return self
+
+    async def __anext__(self) -> StreamEvent:
+        self.provider.started += 1
+        await asyncio.sleep(60)
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        await asyncio.sleep(0)  # closing a real upstream call takes a moment too
+        self.provider.closed += 1
+
+
+@pytest.mark.parametrize("budget", [True, False])
+@pytest.mark.parametrize("generator", [True, False])
+def test_hanging_up_before_the_first_event_cancels_the_upstream_call(
+    make_app: Callable[..., FastAPI],
+    monkeypatch: pytest.MonkeyPatch,
+    budget: bool,
+    generator: bool,
+) -> None:
+    monkeypatch.setattr(app_module, "_STREAMS_PER_BUDGET", 1)
+    provider = SilentProvider(generator)
+    app = make_app(provider=provider, key_monthly_tokens={"alice": 1_000_000} if budget else {})
+    with serving(app) as port:
+        # With a budget there is one place: the later ones show that it is given back.
+        for turn in (1, 2, 3):
+            connection = _open_stream(port)
+            _wait_for(lambda: provider.started == turn, "the stream did not get a place")  # noqa: B023
+            connection.close()
+            _wait_for(lambda: provider.closed == turn, "the upstream call was not cancelled")  # noqa: B023
+        _wait_for(
+            lambda: _count(app, '{route="/v1/messages",status="499"} 3'), "no 499 was counted"
+        )
+        assert _count(app, 'gateway_streams_total{outcome="client_disconnected"} 3')
+        # The upstream had reported nothing, so there is nothing to bill.
+        assert _usage(port)["requests"] == 0
+
+
+class CrossingProvider(MockProvider):
+    """Something happens upstream at the very moment the client hangs up."""
+
+    def __init__(self, failure: Exception | None) -> None:
+        super().__init__()
+        self.failure = failure
+        self.waiting = asyncio.Event()
+        self.closed = 0
+
+    async def stream(self, request: ProviderRequest) -> AsyncIterator[StreamEvent]:
+        try:
+            try:
+                self.waiting.set()
+                await asyncio.sleep(0.5)  # the old gateway did not cancel this
+            except asyncio.CancelledError:
+                pass
+            if self.failure is not None:
+                raise self.failure
+            async for event in super().stream(request):
+                yield event
+        finally:
+            self.closed += 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "statuses", "requests"),
+    [
+        (None, {200}, 1),
+        (ProviderError("Overloaded.", status_code=503), {503}, 0),
+        (RuntimeError("a fault in the adapter"), {500}, 0),
+    ],
+)
+def test_an_event_that_crosses_the_hang_up_is_billed_and_the_place_given_back(
+    make_app: Callable[..., FastAPI],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | None,
+    statuses: set[int],
+    requests: int,
+) -> None:
+    monkeypatch.setattr(app_module, "_STREAMS_PER_BUDGET", 1)
+    head, _, body = _stream_request().partition(b"\r\n\r\n")
+    headers = [
+        (name.lower().encode(), value.encode())
+        for name, value in (line.split(": ") for line in head.decode().split("\r\n")[1:])
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/messages",
+        "raw_path": b"/v1/messages",
+        "query_string": b"",
+        "root_path": "",
+        "headers": headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("gateway", 80),
+    }
+
+    async def run() -> tuple[CrossingProvider, FastAPI, list[int]]:
+        provider = CrossingProvider(failure)
+        app = make_app(provider=provider, key_monthly_tokens={"alice": 1_000_000})
+        seen: list[int] = []
+
+        async def one() -> None:
+            provider.waiting.clear()
+            unread = [{"type": "http.request", "body": body, "more_body": False}]
+
+            async def receive() -> dict[str, Any]:
+                if unread:
+                    return unread.pop()
+                await provider.waiting.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: Any) -> None:
+                if message["type"] == "http.response.start":
+                    seen.append(message["status"])
+
+            await app(scope, receive, send)
+
+        for _ in range(3):  # one place: a second turn needs it back
+            await asyncio.wait_for(one(), 20)
+        return provider, app, seen
+
+    provider, app, seen = asyncio.run(run())
+    assert provider.closed == 3 and len(seen) == 3 and set(seen) == statuses
+    with serving(app) as port:
+        usage = _usage(port)
+    assert usage["requests"] == 3 * requests
+    assert usage.get("input_tokens", 0) == 3 * requests * 200
+
+
 # --- a refused body is read to its end, within limits -----------------------
+
+
+@pytest.mark.parametrize(
+    ("path", "key", "status"),
+    [
+        ("/v1/chat", "wrong", 401),
+        ("/v1/messages", "wrong", 401),
+        ("/no/such/path", "alice-secret", 404),
+        ("/v1/usage", "alice-secret", 405),
+        ("/v1/chat/", "alice-secret", 307),
+    ],
+)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_client_that_is_still_sending_gets_every_other_refusal(
+    make_app: Callable[..., FastAPI], path: str, key: str, status: int, chunked: bool
+) -> None:
+    piece = b"x" * 65536
+    count = 320  # 20 MB, more than the buffers between the two hold
+    size = b"Transfer-Encoding: chunked" if chunked else b"Content-Length: %d" % (count * 65536)
+    with (
+        serving(make_app(max_body_bytes=30_000_000)) as port,
+        socket.create_connection(("127.0.0.1", port), timeout=20) as connection,
+    ):
+        connection.sendall(
+            b"POST %s HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n"
+            b"x-api-key: %s\r\n%s\r\n\r\n" % (path.encode(), key.encode(), size)
+        )
+        for _ in range(count):
+            connection.sendall(b"10000\r\n" + piece + b"\r\n" if chunked else piece)
+        if chunked:
+            connection.sendall(b"0\r\n\r\n")
+        answer = _read_all(connection)
+    assert answer.startswith(b"HTTP/1.1 %d " % status)
+
+
+async def _refuse_unread(scope: Any, receive: Any, send: Any) -> None:
+    """An application that answers ``401`` without looking at the body."""
+    await send({"type": "http.response.start", "status": scope["status"], "headers": []})
+    await send({"type": "http.response.body", "body": b"answer"})
+
+
+async def _read_then_refuse(scope: Any, receive: Any, send: Any) -> None:
+    while (await receive()).get("more_body"):
+        pass
+    await _refuse_unread(scope, receive, send)
+
+
+def _reads(
+    app: Any, messages: list[dict[str, Any]], headers: list[tuple[bytes, bytes]], status: int = 401
+) -> tuple[int, list[dict[str, Any]]]:
+    """How often the body was read when ``app`` had answered, and what was sent.
+
+    After ``messages`` nothing more arrives: reading on would wait for ever.
+    """
+    left = list(messages)
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        if not left:
+            await asyncio.sleep(60)
+        return left.pop(0)
+
+    async def send(message: Any) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "path": "/v1/chat", "headers": headers, "status": status}
+    limited = middleware.BodyLimitMiddleware(app, max_bytes=1000)
+    asyncio.run(asyncio.wait_for(limited(scope, receive, send), 10))  # type: ignore[arg-type]
+    assert b"".join(m.get("body", b"") for m in sent) == b"answer"
+    assert [m.get("more_body", False) for m in sent[1:]][-1] is False
+    return len(messages) - len(left), sent
+
+
+PART = {"type": "http.request", "body": b"x" * 100, "more_body": True}
+LAST = {"type": "http.request", "body": b"x", "more_body": False}
+LENGTH = [(b"content-length", b"301")]
+CHUNKED = [(b"transfer-encoding", b"chunked")]
+
+
+@pytest.mark.parametrize("headers", [LENGTH, CHUNKED])
+@pytest.mark.parametrize("status", [307, 401, 404, 429, 500])
+def test_the_rest_of_a_refused_body_is_read_after_the_answer(
+    headers: list[tuple[bytes, bytes]], status: int
+) -> None:
+    reads, sent = _reads(_refuse_unread, [PART, PART, PART, LAST], headers, status)
+    assert reads == 4
+    # The client has the whole answer before the discarding starts.
+    assert [(m.get("body"), m.get("more_body")) for m in sent[1:]] == [(b"answer", True), (b"", False)]
+
+
+def test_a_client_that_goes_away_ends_the_discarding() -> None:
+    gone = {"type": "http.disconnect"}
+    assert _reads(_refuse_unread, [PART, gone, gone], LENGTH)[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("app", "messages", "headers", "status", "reads"),
+    [
+        (_refuse_unread, [], [], 401, 0),  # no body was announced
+        (_refuse_unread, [], [(b"content-length", b"0")], 404, 0),
+        (_refuse_unread, [], [*LENGTH, (b"expect", b"100-continue")], 401, 0),  # never sent
+        (_refuse_unread, [PART, LAST], LENGTH, 200, 0),  # not refused
+        (_read_then_refuse, [PART, LAST], LENGTH, 400, 2),  # already read to its end
+        (_read_then_refuse, [PART, LAST], CHUNKED, 200, 2),
+    ],
+)
+def test_nothing_else_is_read_and_the_answer_is_passed_on_as_it_was(
+    app: Any, messages: list[dict[str, Any]], headers: list[tuple[bytes, bytes]], status: int, reads: int
+) -> None:
+    done, sent = _reads(app, messages, headers, status)
+    assert done == reads
+    assert sent[1:] == [{"type": "http.response.body", "body": b"answer"}]
+
+
+def test_the_discarding_of_any_refused_body_has_both_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(middleware, "DISCARD_MAX_BYTES", 1000)
+    assert _reads(_refuse_unread, [PART] * 50, CHUNKED)[0] == 10
+    monkeypatch.setattr(middleware, "DISCARD_MAX_SECONDS", 0.2)
+    assert _reads(_refuse_unread, [PART, PART], CHUNKED)[0] == 2  # and then it is silent
 
 
 @pytest.mark.parametrize("path", ["/v1/chat", "/v1/messages"])
