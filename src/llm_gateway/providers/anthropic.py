@@ -15,7 +15,7 @@ from typing import Any
 import anyio
 
 from ..config import ConfigError
-from .base import ProviderError, ProviderRequest, ProviderResult, StreamEvent
+from .base import MESSAGE_FIELDS, ProviderError, ProviderRequest, ProviderResult, StreamEvent
 
 DEFAULT_MODEL = "claude-sonnet-5-6"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -300,6 +300,7 @@ class AnthropicProvider:
         # A Messages request gets its answer back in the Messages shape, so the
         # blocks and the usage object are kept as the upstream returned them.
         usage_object = _plain(usage)
+        message = _plain(response)
         return ProviderResult(
             content=result.content,
             model=result.model,
@@ -309,6 +310,9 @@ class AnthropicProvider:
             blocks=tuple(_plain(block) for block in response.content),
             stop_sequence=getattr(response, "stop_sequence", None),
             usage=usage_object if isinstance(usage_object, Mapping) else None,
+            extra={name: value for name, value in message.items() if name not in MESSAGE_FIELDS}
+            if isinstance(message, Mapping)
+            else None,
         )
 
     async def stream(self, request: ProviderRequest) -> AsyncIterator[StreamEvent]:
